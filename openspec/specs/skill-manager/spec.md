@@ -6,6 +6,20 @@ Squirrel 是面向本机用户的 Rust 终端工具，启动命令为 `squ`。�
 
 ## Requirements
 
+### Requirement: macOS 与 Linux 的命令行安装
+
+Squirrel 必须（SHALL）允许用户通过 Homebrew 或 curl 安装适用于 macOS 和 Linux 的 x64、ARM64 预编译程序。私有 Release 使用具有仓库读取权限的 GitHub 凭据。
+
+#### Scenario: 通过 Homebrew 安装
+
+- **WHEN** 用户添加项目 tap 并安装 `squ`
+- **THEN** Homebrew 校验对应架构的发布包，将 `squ` 加入其可执行文件目录，并可通过 `brew upgrade` 升级。
+
+#### Scenario: 通过 curl 安装或升级
+
+- **WHEN** 用户运行安装脚本
+- **THEN** 脚本根据系统和架构下载发布包，核验 SHA-256 后将可执行文件原子替换到 `~/.local/bin/squ`，或 `SQUIRREL_INSTALL_DIR` 指定的目录。下载或校验失败时保留原有程序。
+
 ### Requirement: 原生 Windows 终端与安装
 
 Squirrel 必须（SHALL）提供 Windows 10/11 x64 和 ARM64 的原生控制台程序。用户安装后可在 PowerShell 或 cmd 中输入 `squ`，进入与 macOS、Linux 相同的五项键盘菜单。

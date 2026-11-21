@@ -1,0 +1,43 @@
+name: Unix installers
+on:
+  push:
+    paths:
+      - install.sh
+      - Formula/squ.rb
+      - .github/workflows/install.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install the release with curl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SQUIRREL_INSTALL_DIR="$RUNNER_TEMP/squ-bin" sh install.sh
+          "$RUNNER_TEMP/squ-bin/squ" --version
+
+      - name: Install the same executable with Homebrew
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew tap jierqiu1204-star/squirrel "$GITHUB_WORKSPACE"
+          brew install jierqiu1204-star/squirrel/squ
+          brew test jierqiu1204-star/squirrel/squ
+          cmp "$(brew --prefix)/bin/squ" "$RUNNER_TEMP/squ-bin/squ"

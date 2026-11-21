@@ -16,19 +16,59 @@ Already have a directory full of `SKILL.md` files? Run `squ` to see which agent 
 
 ## Quick start
 
+On macOS and Linux, Homebrew and curl both install a prebuilt `squ` for ARM64 or x64. On Windows, use the native installer in the [download table](#manual-download).
+
+This repository is private. The examples use a GitHub CLI login with read access to Squirrel. Sign in with `gh auth login --hostname github.com`, or use the token-only instructions below.
+
+### Homebrew
+
+Git must be able to clone this private repository over HTTPS. If you use GitHub CLI, `gh auth setup-git --hostname github.com` configures that access once.
+
+```sh
+brew tap jierqiu1204-star/squirrel https://github.com/jierqiu1204-star/Squirrel.git
+HOMEBREW_GITHUB_API_TOKEN="$(gh auth token --hostname github.com)" brew install jierqiu1204-star/squirrel/squ
+squ --version
+```
+
+To upgrade the CLI, run `brew update`, then repeat the install command with `upgrade` in place of `install`.
+
+### curl
+
+In Bash or Zsh, get a temporary download link from GitHub and install `squ` in `~/.local/bin`. The installer verifies the release archive with SHA-256 before replacing the executable.
+
+```sh
+set -o pipefail
+curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .download_url)" | sh
+```
+
+Run `~/.local/bin/squ --version` to check the installation. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. Run the installer again to upgrade, or set `SQUIRREL_INSTALL_DIR` to choose another directory.
+
+<details>
+<summary>Install with a token and no GitHub CLI</summary>
+
+Export a token with **Contents: read** access to this repository as `GH_TOKEN` in your shell. For Homebrew, configure Git's HTTPS credentials for the tap and use `HOMEBREW_GITHUB_API_TOKEN="$GH_TOKEN"` with the install or upgrade command. For curl, run the following.
+
+```sh
+set -o pipefail
+printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+  curl -qfsS -H @- -H 'Accept: application/vnd.github.raw+json' \
+    https://api.github.com/repos/jierqiu1204-star/Squirrel/contents/install.sh | sh
+```
+
+</details>
+
+### Manual download
+
 | Platform | Download | Run |
 | --- | --- | --- |
 | macOS · Apple silicon | [squ-macos-arm64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-macos-arm64.tar.gz) | Extract the archive and run `./squ`. |
+| macOS · Intel | [squ-macos-x64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-macos-x64.tar.gz) | Extract the archive and run `./squ`. |
+| Linux · x64 | [squ-linux-x64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-linux-x64.tar.gz) | Extract the archive and run `./squ`. |
+| Linux · ARM64 | [squ-linux-arm64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-linux-arm64.tar.gz) | Extract the archive and run `./squ`. |
 | Windows 10/11 · x64 | [squ-windows-x64.zip](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-windows-x64.zip) | Extract the ZIP and run `.\install.cmd`. |
 | Windows 10/11 · ARM64 | [squ-windows-arm64.zip](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-windows-arm64.zip) | Extract the ZIP and run `.\install.cmd`. |
-| Linux or Intel Mac | [Build from source](#build-from-source) | Run `squ` after installation. |
 
-On macOS, run these commands from the download directory.
-
-```sh
-tar -xzf squ-macos-arm64.tar.gz
-./squ
-```
+The release includes [SHA256SUMS-unix](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/SHA256SUMS-unix) for all four tarballs and [SHA256SUMS](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/SHA256SUMS) for the Windows ZIP files.
 
 On Windows, keep `install.cmd` next to `squ.exe`. The installer adds `%LOCALAPPDATA%\Programs\Squirrel` to your user PATH. Open a new PowerShell or Command Prompt and run `squ`. You can also launch `.\squ.exe` directly from the extracted folder.
 

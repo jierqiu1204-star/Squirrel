@@ -16,19 +16,59 @@
 
 ## 快速开始
 
+macOS 和 Linux 用户可以用 Homebrew 或 curl 直接安装适用于 ARM64 或 x64 的 `squ`。Windows 用户可从[下载表](#手动下载)获取原生安装包。
+
+仓库目前为私有。以下示例使用有仓库读取权限的 GitHub CLI 账号，可通过 `gh auth login --hostname github.com` 登录。也可以按下方的说明直接用令牌安装。
+
+### Homebrew
+
+Git 需要能通过 HTTPS 克隆这个私有仓库。使用 GitHub CLI 的用户运行一次 `gh auth setup-git --hostname github.com` 即可配置。
+
+```sh
+brew tap jierqiu1204-star/squirrel https://github.com/jierqiu1204-star/Squirrel.git
+HOMEBREW_GITHUB_API_TOKEN="$(gh auth token --hostname github.com)" brew install jierqiu1204-star/squirrel/squ
+squ --version
+```
+
+升级 CLI 时，先运行 `brew update`，再把上面安装命令中的 `install` 换成 `upgrade` 执行。
+
+### curl
+
+在 Bash 或 Zsh 中运行下面的命令，即可通过 GitHub 临时下载链接安装到 `~/.local/bin`。安装脚本会先核对发布包的 SHA-256，再替换可执行文件。
+
+```sh
+set -o pipefail
+curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .download_url)" | sh
+```
+
+运行 `~/.local/bin/squ --version` 可检查安装结果。如果终端找不到 `squ`，可将 `export PATH="$HOME/.local/bin:$PATH"` 加入 shell 配置。再次运行安装命令即可升级，也可通过 `SQUIRREL_INSTALL_DIR` 指定安装目录。
+
+<details>
+<summary>不用 GitHub CLI，直接用令牌安装</summary>
+
+将有本仓库 **Contents: read** 权限的令牌导出为 `GH_TOKEN`。使用 Homebrew 时，先为 Git 配置 HTTPS 凭据，以便添加 tap，然后在安装或升级命令前加上 `HOMEBREW_GITHUB_API_TOKEN="$GH_TOKEN"`。使用 curl 时，运行以下命令。
+
+```sh
+set -o pipefail
+printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+  curl -qfsS -H @- -H 'Accept: application/vnd.github.raw+json' \
+    https://api.github.com/repos/jierqiu1204-star/Squirrel/contents/install.sh | sh
+```
+
+</details>
+
+### 手动下载
+
 | 平台 | 下载 | 运行方式 |
 | --- | --- | --- |
 | macOS · Apple 芯片 | [squ-macos-arm64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-macos-arm64.tar.gz) | 解压后运行 `./squ`。 |
+| macOS · Intel 芯片 | [squ-macos-x64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-macos-x64.tar.gz) | 解压后运行 `./squ`。 |
+| Linux · x64 | [squ-linux-x64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-linux-x64.tar.gz) | 解压后运行 `./squ`。 |
+| Linux · ARM64 | [squ-linux-arm64.tar.gz](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-linux-arm64.tar.gz) | 解压后运行 `./squ`。 |
 | Windows 10/11 · x64 | [squ-windows-x64.zip](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-windows-x64.zip) | 解压后运行 `.\install.cmd`。 |
 | Windows 10/11 · ARM64 | [squ-windows-arm64.zip](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/squ-windows-arm64.zip) | 解压后运行 `.\install.cmd`。 |
-| Linux 或 Intel 芯片的 Mac | [从源码安装](#从源码安装) | 安装后运行 `squ`。 |
 
-在 macOS 上，打开终端，进入下载目录后运行以下命令。
-
-```sh
-tar -xzf squ-macos-arm64.tar.gz
-./squ
-```
+Release 中的 [SHA256SUMS-unix](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/SHA256SUMS-unix) 可用于校验四个 tar.gz 包，[SHA256SUMS](https://github.com/jierqiu1204-star/Squirrel/releases/latest/download/SHA256SUMS) 可用于校验 Windows ZIP 包。
 
 在 Windows 上，将 `install.cmd` 和 `squ.exe` 放在同一目录。运行安装脚本后，`%LOCALAPPDATA%\Programs\Squirrel` 会加入当前用户的 `PATH`。新开一个 PowerShell 或命令提示符（cmd）窗口，输入 `squ` 即可启动。也可以直接在解压目录运行 `.\squ.exe`。
 
