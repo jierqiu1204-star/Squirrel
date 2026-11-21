@@ -1,0 +1,52 @@
+name: Native Windows
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    strategy:
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    env:
+      TERM: xterm-256color
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Install as the current user
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/squ.exe, packaging/windows/install.cmd package
+          $envKey = Get-Item HKCU:\Environment
+          $before = [string]$envKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          .\package\install.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\package\install.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:LOCALAPPDATA 'Programs\Squirrel'
+          $after = [string]$envKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if ($before -and !$after.StartsWith($before)) { throw 'Existing user PATH entries changed' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+          if (@($userPath | Where-Object { $_ -eq $bin }).Count -ne 1) { throw 'User PATH entry missing or duplicated' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Open and operate the menu in PowerShell and cmd
+        run: |
+          python -m pip install --only-binary=:all: pywinpty==3.1.2
+          python tests/windows_console.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: squ-windows-${{ matrix.arch }}
+          path: package/
+          if-no-files-found: error
