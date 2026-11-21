@@ -21,7 +21,7 @@ install_squ() {
         Linux/x86_64)
             asset=774358082
             sha=4519e9dd38c21bb921b5728020fc27288b8d65dcbd22bdf9ab6397ace48425af ;;
-        *) fail "No release binary for $platform. See the README for source and Windows installation." ;;
+        *) fail "Unsupported platform for the curl installer ($platform). See the installation options in the README." ;;
     esac
 
     dest=${SQUIRREL_INSTALL_DIR:-"$HOME/.local/bin"}

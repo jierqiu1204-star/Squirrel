@@ -1,0 +1,51 @@
+# Squirrel CLI installation for agents
+
+Install the native `squ` executable for the current user. The private GitHub repository is `jierqiu1204-star/Squirrel`. Use the user's authenticated GitHub CLI session or an existing token with Contents read access. If authentication is needed, have the user sign in locally with `gh auth login --hostname github.com`.
+
+Choose the instructions for the user's operating system. If `squ` is already installed, check its location and `squ --version` first. Report the installed executable's path and version when finished.
+
+## macOS and Linux
+
+ARM64 and x64 have prebuilt releases. Use Homebrew when the user requests it or already manages `squ` with it. Otherwise use curl.
+
+### Homebrew
+
+Run in a shell with access to the private repository. If Git needs credentials for the tap, run `gh auth setup-git --hostname github.com` once.
+
+```sh
+brew tap jierqiu1204-star/squirrel https://github.com/jierqiu1204-star/Squirrel.git
+HOMEBREW_GITHUB_API_TOKEN="$(gh auth token --hostname github.com)" brew install jierqiu1204-star/squirrel/squ
+"$(brew --prefix)/bin/squ" --version
+```
+
+For an existing Homebrew installation, use `brew update` followed by the same authenticated command with `upgrade` in place of `install`. With an exported `GH_TOKEN` and configured Git HTTPS credentials, supply `HOMEBREW_GITHUB_API_TOKEN="$GH_TOKEN"` instead.
+
+### curl
+
+Run in Bash or Zsh. The installer selects the platform, checks the archive's pinned SHA-256, and installs to `~/.local/bin` or the directory set by `SQUIRREL_INSTALL_DIR`.
+
+```sh
+set -o pipefail
+curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .download_url)" | sh
+```
+
+If only an exported `GH_TOKEN` is available, fetch the same installer directly from the GitHub Contents API.
+
+```sh
+set -o pipefail
+printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+  curl -qfsS -H @- -H 'Accept: application/vnd.github.raw+json' \
+    https://api.github.com/repos/jierqiu1204-star/Squirrel/contents/install.sh | sh
+```
+
+After the installer succeeds, run `"${SQUIRREL_INSTALL_DIR:-$HOME/.local/bin}/squ" --version`. If that directory is outside the user's PATH, give them the full executable path.
+
+## Native Windows 10/11
+
+Use native PowerShell for installation. The installed executable works in both PowerShell and cmd.
+
+1. Identify the native architecture with `(Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture`. Value 9 uses `squ-windows-x64.zip`, and value 12 uses `squ-windows-arm64.zip`.
+2. Read `gh api repos/jierqiu1204-star/Squirrel/releases/latest`. Set `$tag` to its `tag_name` and `$name` to the matching ZIP asset's name. Keep that asset's `digest` for verification.
+3. Create a fresh temporary directory at `$stage` and run `gh release download $tag --repo jierqiu1204-star/Squirrel --pattern $name --dir $stage`. If using only a token, fetch the same release metadata with `Invoke-RestMethod`, then download the asset's API `url` with `Invoke-WebRequest -UseBasicParsing`. Use the GitHub bearer token on the API requests and `Accept: application/octet-stream` on the asset request.
+4. Compute the ZIP's SHA-256 with `Get-FileHash -Algorithm SHA256`. Compare the hex value with the part of `digest` after `sha256:`, ignoring case. Continue only if they match. Use `Expand-Archive`, run the bundled `install.cmd` with `squ.exe` beside it, and check its exit code.
+5. Verify with `& "$env:LOCALAPPDATA\Programs\Squirrel\squ.exe" --version`, then remove the temporary download directory. The installer adds the executable directory to the user's PATH for new terminal sessions.
