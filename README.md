@@ -4,6 +4,7 @@
 <h1 align="center">Squirrel</h1>
 <p align="center"><strong>An ultra-lightweight CLI to manage, track, and update AI agent skills.</strong><br>
 For Codex, Claude Code, OpenCode, and other local coding agents.</p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#using-squ">Using squ</a> ·
