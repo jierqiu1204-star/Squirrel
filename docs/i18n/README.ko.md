@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## 빠른 시작
 
-Homebrew와 curl은 macOS 및 Linux의 ARM64와 x64를 지원합니다. Windows 10/11에서는 아래의 에이전트 설치 방법을 이용하세요. 비공개 저장소이므로 먼저 읽기 권한이 있는 계정으로 `gh auth login --hostname github.com`을 실행하세요.
+Homebrew와 curl은 macOS 및 Linux의 ARM64와 x64를 지원합니다. Windows 10/11에서는 [PowerShell로 Squirrel을 설치](../../README.md#windows-powershell)하세요. 비공개 저장소이므로 먼저 읽기 권한이 있는 계정으로 `gh auth login --hostname github.com`을 실행하세요.
 
 ### Homebrew
 

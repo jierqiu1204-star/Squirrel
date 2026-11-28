@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## クイックスタート
 
-Homebrew と curl は macOS と Linux の ARM64・x64 に対応しています。Windows 10/11 では下記のエージェントによるインストールを利用できます。プライベートリポジトリのため、最初に読み取り権限のあるアカウントで `gh auth login --hostname github.com` を実行してください。
+Homebrew と curl は macOS と Linux の ARM64・x64 に対応しています。Windows 10/11 では [PowerShell で Squirrel をインストール](../../README.md#windows-powershell)できます。プライベートリポジトリのため、最初に読み取り権限のあるアカウントで `gh auth login --hostname github.com` を実行してください。
 
 ### Homebrew
 

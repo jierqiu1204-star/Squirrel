@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## Szybki start
 
-Homebrew i curl działają w systemach macOS i Linux na ARM64 i x64. W systemie Windows 10/11 możesz skorzystać z opisanej poniżej instalacji przez agenta. Repozytorium jest prywatne. Zaloguj się raz poleceniem `gh auth login --hostname github.com`, korzystając z konta z dostępem do odczytu.
+Homebrew i curl działają w systemach macOS i Linux na ARM64 i x64. W systemie Windows 10/11 możesz [zainstalować Squirrel za pomocą programu PowerShell](../../README.md#windows-powershell). Repozytorium jest prywatne. Zaloguj się raz poleceniem `gh auth login --hostname github.com`, korzystając z konta z dostępem do odczytu.
 
 ### Homebrew
 

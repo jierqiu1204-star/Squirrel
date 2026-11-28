@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## 快速开始
 
-Homebrew 和 curl 支持 macOS 和 Linux 的 ARM64、x64 版本。Windows 10/11 用户可以让 Agent 安装原生版。仓库目前为私有，请先运行 `gh auth login --hostname github.com`，登录有读取权限的 GitHub 账号。
+Homebrew 和 curl 支持 macOS 和 Linux 的 ARM64、x64 版本。Windows 10/11 可用 PowerShell 安装原生版。仓库目前为私有，请先运行 `gh auth login --hostname github.com`，登录有读取权限的 GitHub 账号。
 
 ### Homebrew
 
@@ -43,6 +43,16 @@ curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .d
 ```
 
 在 Bash 或 Zsh 中运行。脚本会核对安装包的 SHA-256，再把 `squ` 装到 `~/.local/bin`。安装后可以直接运行 `~/.local/bin/squ`。
+
+### Windows PowerShell
+
+安装 GitHub CLI 并按上面的步骤登录。在 PowerShell 中运行下方命令。脚本会选择 x64 或 ARM64 安装包，校验 SHA-256，并为当前用户安装 `squ`。 [GitHub CLI](https://cli.github.com/)
+
+```powershell
+& { $script = gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' repos/jierqiu1204-star/Squirrel/contents/install.ps1; if ($LASTEXITCODE -ne 0 -or -not $script) { throw 'Could not download the Squirrel installer.' }; & ([scriptblock]::Create(($script -join [Environment]::NewLine))) }
+```
+
+安装后，重新打开 PowerShell 或 cmd，运行 `squ`。
 
 ### 让 AI Agent 安装
 

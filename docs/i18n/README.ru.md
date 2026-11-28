@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## Быстрый старт
 
-Homebrew и curl поддерживают macOS и Linux на ARM64 и x64. В Windows 10/11 можно воспользоваться установкой через агента, описанной ниже. Репозиторий закрытый. Один раз выполните `gh auth login --hostname github.com` для учётной записи с правом чтения.
+Homebrew и curl поддерживают macOS и Linux на ARM64 и x64. В Windows 10/11 можно [установить Squirrel через PowerShell](../../README.md#windows-powershell). Репозиторий закрытый. Один раз выполните `gh auth login --hostname github.com` для учётной записи с правом чтения.
 
 ### Homebrew
 

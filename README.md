@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## Quick start
 
-Homebrew and curl support macOS and Linux on ARM64 and x64. On Windows 10/11, choose the agent option below. The repository is private. Sign in once with `gh auth login --hostname github.com` using an account with read access.
+Homebrew and curl support macOS and Linux on ARM64 and x64. PowerShell installs the native version on Windows 10/11. The repository is private. Sign in once with `gh auth login --hostname github.com` using an account with read access.
 
 ### Homebrew
 
@@ -43,6 +43,16 @@ curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .d
 ```
 
 In Bash or Zsh, the installer verifies the archive with SHA-256 and installs `squ` in `~/.local/bin`. You can run `~/.local/bin/squ` directly.
+
+### Windows PowerShell
+
+Install the GitHub CLI and sign in as shown above. Run this command in PowerShell to select the x64 or ARM64 package, verify its SHA-256 digest, and install `squ` for your user account. [GitHub CLI](https://cli.github.com/)
+
+```powershell
+& { $script = gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' repos/jierqiu1204-star/Squirrel/contents/install.ps1; if ($LASTEXITCODE -ne 0 -or -not $script) { throw 'Could not download the Squirrel installer.' }; & ([scriptblock]::Create(($script -join [Environment]::NewLine))) }
+```
+
+Open a new PowerShell or Command Prompt window and run `squ`.
 
 ### Install with an AI agent
 

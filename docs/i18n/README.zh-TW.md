@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## 快速開始
 
-Homebrew 和 curl 適用於 ARM64 與 x64 的 macOS 和 Linux。Windows 10/11 使用者可選下方的 Agent 安裝方式。這是私人儲存庫，請先以有讀取權限的帳號執行 `gh auth login --hostname github.com` 登入。
+Homebrew 和 curl 適用於 ARM64 與 x64 的 macOS 和 Linux。Windows 10/11 使用者可[透過 PowerShell 安裝 Squirrel](../../README.zh-CN.md#windows-powershell)。這是私人儲存庫，請先以有讀取權限的帳號執行 `gh auth login --hostname github.com` 登入。
 
 ### Homebrew
 

@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## Démarrage rapide
 
-Homebrew et curl prennent en charge macOS et Linux sur ARM64 et x64. Sous Windows 10/11, utilisez l’installation par un agent décrite ci-dessous. Le dépôt est privé. Connectez-vous une première fois avec `gh auth login --hostname github.com` en utilisant un compte qui dispose d’un accès en lecture.
+Homebrew et curl prennent en charge macOS et Linux sur ARM64 et x64. Sous Windows 10/11, [installez Squirrel avec PowerShell](../../README.md#windows-powershell). Le dépôt est privé. Connectez-vous une première fois avec `gh auth login --hostname github.com` en utilisant un compte qui dispose d’un accès en lecture.
 
 ### Homebrew
 

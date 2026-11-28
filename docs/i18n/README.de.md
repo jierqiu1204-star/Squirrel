@@ -24,7 +24,7 @@ Codex · Claude Code · OpenCode</p>
 
 ## Schnellstart
 
-Homebrew und curl unterstützen macOS und Linux auf ARM64 und x64. Unter Windows 10/11 kannst du die Installation einem Agenten überlassen. Melde dich für dieses private Repository einmal mit `gh auth login --hostname github.com` über ein Konto mit Lesezugriff an.
+Homebrew und curl unterstützen macOS und Linux auf ARM64 und x64. Unter Windows 10/11 kannst du [Squirrel mit PowerShell installieren](../../README.md#windows-powershell). Melde dich für dieses private Repository einmal mit `gh auth login --hostname github.com` über ein Konto mit Lesezugriff an.
 
 ### Homebrew
 
