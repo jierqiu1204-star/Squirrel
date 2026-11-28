@@ -71,7 +71,7 @@ Squirrel najpierw sprawdza dane instalacji i lokalne metadane Git. Jeśli źród
 <details>
 <summary>Limity wyszukiwania i dane lokalne</summary>
 
-Jednocześnie mogą trwać dwa wyszukiwania. Każde ma 30 sekund na sprawdzenie do trzech lokalnych wskazówek i pięciu różnych kandydatów z indeksu. Jeśli po 15 sekundach indeks zwrócił kandydatów, pozostały czas służy do ich weryfikacji. Historia kolekcji otrzymuje osobne 30 sekund. Informacje o przerwanych i bezowocnych wyszukiwaniach pozostają zapisane po restarcie.
+W trybie anonimowym mogą trwać jednocześnie maksymalnie dwa wyszukiwania, a z tokenem GitHub maksymalnie trzy. Każde ma 30 sekund na sprawdzenie do trzech lokalnych wskazówek i pięciu różnych kandydatów z indeksu. Jeśli po 15 sekundach indeks zwrócił kandydatów, pozostały czas służy do ich weryfikacji. Historia kolekcji otrzymuje osobne 30 sekund. Informacje o przerwanych i bezowocnych wyszukiwaniach pozostają zapisane po restarcie.
 
 Potwierdzenie wymaga identycznej treści `SKILL.md` w jednej dającej się ustalić ścieżce instalacji. Znana liczba gwiazdek ma pierwszeństwo, a remisy rozstrzyga kolejność alfabetyczna pełnych nazw repozytoriów. Kolekcja potwierdzona później może zastąpić automatyczne dopasowanie. Dla jawnie podanych źródeł Gitee można użyć `GITEE_TOKEN`. Aby wypróbować oddzielny zestaw umiejętności, ustaw `SQUIRREL_HOME` na istniejący katalog.
 

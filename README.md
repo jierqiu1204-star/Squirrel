@@ -81,7 +81,7 @@ Squirrel checks installation records and local Git metadata first. For unresolve
 <details>
 <summary>Search limits and local state</summary>
 
-Two searches run at once. Each has 30 seconds to check up to three local hints and five distinct index candidates. Once 15 seconds have elapsed and the index has returned candidates, the remaining time goes to verification. Collection history gets a separate 30 seconds. Misses and interrupted searches are saved across restarts.
+Up to two searches run at once without a GitHub token, or up to three with one. Each has 30 seconds to check up to three local hints and five distinct index candidates. Once 15 seconds have elapsed and the index has returned candidates, the remaining time goes to verification. Collection history gets a separate 30 seconds. Misses and interrupted searches are saved across restarts.
 
 Verification requires identical `SKILL.md` contents at a unique installable path. Known star counts rank ahead of unknown counts. Ties use the repository’s full name in alphabetical order. A later verified collection can improve an automatic match. Explicit Gitee sources accept `GITEE_TOKEN`. To try an isolated inventory, point `SQUIRREL_HOME` at an existing directory.
 

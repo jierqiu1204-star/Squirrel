@@ -71,7 +71,7 @@ O Squirrel consulta primeiro os registros de instalação e os metadados locais 
 <details>
 <summary>Limites da busca e dados locais</summary>
 
-O Squirrel faz até duas buscas ao mesmo tempo. Cada uma tem 30 segundos para verificar até três pistas locais e cinco candidatos distintos do índice. Depois de 15 segundos, se o índice já tiver retornado candidatos, o tempo restante é usado para verificá-los. O histórico de uma coleção tem mais 30 segundos. Buscas interrompidas ou sem resultado ficam registradas entre sessões.
+O Squirrel faz até duas buscas anônimas ao mesmo tempo e até três com um token do GitHub. Cada uma tem 30 segundos para verificar até três pistas locais e cinco candidatos distintos do índice. Depois de 15 segundos, se o índice já tiver retornado candidatos, o tempo restante é usado para verificá-los. O histórico de uma coleção tem mais 30 segundos. Buscas interrompidas ou sem resultado ficam registradas entre sessões.
 
 A verificação exige conteúdo idêntico em `SKILL.md` e um único caminho de instalação correspondente. Contagens de estrelas conhecidas têm prioridade, e empates são resolvidos pela ordem alfabética do nome completo do repositório. Uma coleção verificada depois pode substituir uma associação automática. Origens explícitas do Gitee aceitam `GITEE_TOKEN`. Para testar com um inventário separado, aponte `SQUIRREL_HOME` para um diretório existente.
 

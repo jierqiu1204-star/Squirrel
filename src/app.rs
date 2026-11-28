@@ -192,7 +192,6 @@ pub struct App {
 }
 
 const ORIGIN_TIMEOUT: Duration = Duration::from_secs(30);
-const ORIGIN_WORKERS: usize = 2;
 const UPDATE_WORKERS: usize = 2;
 
 pub struct OriginProgress {
@@ -295,6 +294,10 @@ impl Lookup {
     }
 }
 
+fn origin_worker_count(search: &Search) -> usize {
+    if search.uses_code_search() { 3 } else { 2 }
+}
+
 fn origin_workers(
     search: Search,
     out: Sender<Message>,
@@ -302,7 +305,8 @@ fn origin_workers(
     let mut threads = Vec::new();
     let (input, jobs) = mpsc::channel::<Arc<Lookup>>();
     let jobs = Arc::new(Mutex::new(jobs));
-    for _ in 0..ORIGIN_WORKERS {
+    let workers = origin_worker_count(&search);
+    for _ in 0..workers {
         let jobs = jobs.clone();
         let search = search.clone();
         let out = out.clone();
@@ -348,7 +352,7 @@ fn origin_workers(
             index: search,
             jobs: input,
             waiting: VecDeque::new(),
-            idle: ORIGIN_WORKERS,
+            idle: workers,
             history,
             histories: HashMap::new(),
             outcomes: HashMap::new(),
@@ -2079,8 +2083,6 @@ mod tests {
         static RELEASE: AtomicBool = AtomicBool::new(false);
         let tmp = tempdir()?;
         let home = tmp.path().canonicalize()?;
-        let first = local_skill(&home, ".agents/skills/a-busy")?;
-        let second = local_skill(&home, ".agents/skills/b-busy")?;
         let last = local_skill(&home, ".agents/skills/z-last")?;
         fs::write(last.join("SKILL.md"), "hello\n")?;
         let api = Forge {
@@ -2104,10 +2106,16 @@ mod tests {
                 )
             },
         };
-        let mut app = App::open(&home, api)?;
+        let search = Search::new(api);
+        let workers = origin_worker_count(&search);
+        let mut busy = Vec::new();
+        for i in 0..workers {
+            busy.push(local_skill(&home, &format!(".agents/skills/{i}-busy"))?);
+        }
+        let mut app = App::with_search(&home, api, search)?;
         until(&mut app, |app| {
-            app.pending[&first].deadline.get().is_some()
-                && app.pending[&second].deadline.get().is_some()
+            busy.iter()
+                .all(|path| app.pending[path].deadline.get().is_some())
         });
         let queued = app.pending[&last].clone();
         assert!(queued.deadline.get().is_none());
@@ -2115,7 +2123,7 @@ mod tests {
         let progress = app.page().origins.unwrap();
         assert_eq!(
             (progress.checked, progress.total, progress.found),
-            (0, 3, 0)
+            (0, workers + 1, 0)
         );
         app.push(Screen::Details(queued.skill.clone()));
         assert!(app.page().note.starts_with("Queued"));
@@ -2128,7 +2136,7 @@ mod tests {
         let progress = app.search.as_ref().unwrap().progress(0);
         assert_eq!(
             (progress.checked, progress.total, progress.found),
-            (3, 3, 1)
+            (workers + 1, workers + 1, 1)
         );
         assert!(*queued.deadline.get().unwrap() >= released + ORIGIN_TIMEOUT);
         Ok(())
@@ -2139,8 +2147,9 @@ mod tests {
         use serde_json::json;
         use std::sync::atomic::AtomicUsize;
         static TREES: AtomicUsize = AtomicUsize::new(0);
+        static EXPECTED_ACTIVE: AtomicUsize = AtomicUsize::new(0);
         static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
-        static STOPPED: AtomicBool = AtomicBool::new(false);
+        static STOPPED: AtomicUsize = AtomicUsize::new(0);
         let tmp = tempdir()?;
         let home = tmp.path().canonicalize()?;
         let put = |path: &str, text: &str| -> Result<PathBuf> {
@@ -2149,7 +2158,6 @@ mod tests {
             Ok(path)
         };
         let seed = put(".agents/skills/z-seed", "collection")?;
-        let pending = put(".agents/skills/a-pending", "hello\n")?;
         let queued = put(".agents/skills/zz-queued", "world\n")?;
         let unresolved = put(".agents/skills/zzz-unresolved", "ambiguous")?;
         let cached = put(".codex/skills/renamed", "hello\n")?;
@@ -2180,13 +2188,13 @@ mod tests {
                     .find(|(k, _)| k == "q")
                     .map(|(_, v)| v.into_owned());
                 if let Some(q) = q {
-                    if q.contains("\"a-pending\"") {
+                    if q.contains("-pending\"") {
                         ACTIVE_REQUESTS.fetch_add(1, Ordering::Relaxed);
                         let done = stop.unwrap();
                         while !done() {
                             thread::sleep(Duration::from_millis(5));
                         }
-                        STOPPED.store(true, Ordering::Relaxed);
+                        STOPPED.fetch_add(1, Ordering::Relaxed);
                         anyhow::bail!("Cancelled in-flight name search");
                     }
                     if q.contains("\"zzz-unresolved\"") {
@@ -2194,7 +2202,10 @@ mod tests {
                     }
                     assert!(q.contains("\"z-seed\""), "Unexpected public search {q}");
                     let done = stop.unwrap();
-                    while ACTIVE_REQUESTS.load(Ordering::Relaxed) == 0 && !done() {
+                    while ACTIVE_REQUESTS.load(Ordering::Relaxed)
+                        < EXPECTED_ACTIVE.load(Ordering::Relaxed)
+                        && !done()
+                    {
                         thread::sleep(Duration::from_millis(2));
                     }
                     return Ok(if url.path() != "/search/repositories" {
@@ -2214,26 +2225,39 @@ mod tests {
                 ]}))
             },
         };
-        let mut app = App::open(&home, api)?;
-        let in_flight = app.pending[&pending].clone();
+        let search = Search::new(api);
+        let active_count = origin_worker_count(&search) - 1;
+        EXPECTED_ACTIVE.store(active_count, Ordering::Relaxed);
+        let mut active = Vec::new();
+        for i in 0..active_count {
+            active.push(put(&format!(".agents/skills/{i}-pending"), "hello\n")?);
+        }
+        let mut app = App::with_search(&home, api, search)?;
+        let in_flight: Vec<_> = active
+            .iter()
+            .map(|path| app.pending[path].clone())
+            .collect();
         let waiting = app.pending[&queued].clone();
         fs::write(edited.join("SKILL.md"), "edited after inventory")?;
         until(&mut app, |a| {
-            a.pending.is_empty() && STOPPED.load(Ordering::Relaxed)
+            a.pending.is_empty() && STOPPED.load(Ordering::Relaxed) == active_count
         });
-        assert!(in_flight.done());
+        assert!(in_flight.iter().all(|job| job.done()));
         assert!(waiting.deadline.get().is_none());
-        assert_eq!(ACTIVE_REQUESTS.load(Ordering::Relaxed), 1);
+        assert_eq!(ACTIVE_REQUESTS.load(Ordering::Relaxed), active_count);
         assert_eq!(app.store.state.records[&queued].origin.path, "nested/west");
         assert!(matches!(
             app.store.attempt(&Skill::read(&unresolved)?),
             Some(SearchAttempt::Miss(_))
         ));
-        app.receive(Message::Found(in_flight, Err("Late public result".into())))?;
+        for job in in_flight {
+            app.receive(Message::Found(job, Err("Late public result".into())))?;
+        }
         let progress = app.search.as_ref().unwrap().progress(0);
+        let matched = active.len() + 4;
         assert_eq!(
             (progress.checked, progress.total, progress.found),
-            (6, 6, 5)
+            (matched + 1, matched + 1, matched)
         );
         assert_eq!(
             app.store.state.records[&seed].origin.path,
@@ -2243,7 +2267,7 @@ mod tests {
         assert_eq!(TREES.load(Ordering::Relaxed), 1);
         drop(app);
         let store = Store::open(&home)?;
-        for p in [&pending, &cached, &copy] {
+        for p in active.iter().chain([&cached, &copy]) {
             assert_eq!(
                 store.state.records[p].origin.to_string(),
                 "https://github.com/other/z-seed/tree/stable/tools/east"

@@ -935,6 +935,10 @@ impl Search {
         }
     }
 
+    pub fn uses_code_search(&self) -> bool {
+        self.code_search
+    }
+
     pub fn cached_origin(&self, oid: &str, previous: Option<&Origin>) -> Option<Origin> {
         let cache = self.cache.lock().unwrap();
         if let Some(old) = previous

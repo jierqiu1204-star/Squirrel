@@ -71,7 +71,7 @@ Squirrel consulte d’abord les traces d’installation et les métadonnées Git
 <details>
 <summary>Limites de recherche et données locales</summary>
 
-Deux recherches peuvent s’exécuter en parallèle. Chacune dispose de 30 secondes pour vérifier jusqu’à trois indices locaux et cinq candidats distincts issus de l’index. Après 15 secondes, si l’index a fourni des candidats, le temps restant sert à les vérifier. L’historique d’une collection dispose de 30 secondes supplémentaires. Les recherches interrompues ou sans résultat restent en mémoire au redémarrage.
+La recherche anonyme lance jusqu’à deux recherches en parallèle, et jusqu’à trois avec un jeton GitHub. Chacune dispose de 30 secondes pour vérifier jusqu’à trois indices locaux et cinq candidats distincts issus de l’index. Après 15 secondes, si l’index a fourni des candidats, le temps restant sert à les vérifier. L’historique d’une collection dispose de 30 secondes supplémentaires. Les recherches interrompues ou sans résultat restent en mémoire au redémarrage.
 
 La vérification exige un `SKILL.md` identique à un emplacement d’installation unique. Les nombres d’étoiles connus sont prioritaires. En cas d’égalité, l’ordre alphabétique du nom complet du dépôt tranche. Une collection vérifiée ultérieurement peut remplacer une attribution automatique. Les origines Gitee explicites acceptent `GITEE_TOKEN`. Pour tester un inventaire isolé, faites pointer `SQUIRREL_HOME` vers un répertoire existant.
 
