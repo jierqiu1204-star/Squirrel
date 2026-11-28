@@ -467,7 +467,7 @@ fn api_unavailable(error: &anyhow::Error) -> bool {
     .any(|hint| message.contains(hint))
 }
 
-fn read_catalog<T>(cat: &Catalog, read: impl Fn(&Catalog) -> Result<T>) -> Result<T> {
+fn read_catalog<T>(cat: &Catalog, mut read: impl FnMut(&Catalog) -> Result<T>) -> Result<T> {
     match read(cat) {
         Err(e) if cat.git.is_none() && api_unavailable(&e) => {
             read(&Catalog::git_dir(&cat.repo, &cat.branch)?)
@@ -572,7 +572,11 @@ impl Forge {
         })
     }
 
-    pub fn resolve(&self, link: &str) -> Result<Vec<Choice>> {
+    pub fn resolve(
+        &self,
+        link: &str,
+        mut progress: impl FnMut(Option<(usize, usize)>),
+    ) -> Result<Vec<Choice>> {
         let (repo, tail) = parse_link(link)?;
         let (cat, prefix) = if tail.is_empty() {
             (self.catalog(&repo, "")?, String::new())
@@ -599,12 +603,18 @@ impl Forge {
             found.ok_or_else(|| last.unwrap_or_else(|| anyhow!("Remote branch not found")))?
         };
         let mut choices = read_catalog(&cat, |c| {
-            c.manifests(&prefix, false)
-                .into_iter()
-                .map(|n| self.choice(c, n))
-                .collect::<Result<Vec<_>>>()
+            let manifests = c.manifests(&prefix, false);
+            let total = manifests.len();
+            ensure!(total > 0, "No skills found at this URL");
+            let mut choices = Vec::with_capacity(total);
+            progress(Some((0, total)));
+            for node in manifests {
+                let choice = self.choice(c, node).inspect_err(|_| progress(None))?;
+                choices.push(choice);
+                progress(Some((choices.len(), total)));
+            }
+            Ok(choices)
         })?;
-        ensure!(!choices.is_empty(), "No skills found at this URL");
         let snapshot = Arc::new(cat);
         for choice in &mut choices {
             choice.snapshot = Some(Arc::clone(&snapshot));
@@ -2111,7 +2121,10 @@ pub(crate) mod tests {
         let s = Skill::read(&flat)?;
         let api = Forge { get: fixture };
         let origin = api
-            .resolve("https://gitee.com/demo/pack/tree/main/skills/folder")?
+            .resolve(
+                "https://gitee.com/demo/pack/tree/main/skills/folder",
+                |_| {},
+            )?
             .remove(0)
             .origin;
         store.bind(&s, origin.clone())?;
@@ -2126,9 +2139,15 @@ pub(crate) mod tests {
     #[test]
     fn resolve_install_rebind_and_check_subtree() -> Result<()> {
         let api = Forge { get: fixture };
-        assert_eq!(api.resolve("https://github.com/demo/pack")?.len(), 2);
+        let mut progress = vec![];
+        let choices = api.resolve("https://github.com/demo/pack", |p| progress.push(p))?;
+        assert_eq!(choices.len(), 2);
+        assert_eq!(progress, [Some((0, 2)), Some((1, 2)), Some((2, 2))]);
         let choice = api
-            .resolve("https://gitee.com/demo/pack/blob/main/skills/folder/SKILL.md")?
+            .resolve(
+                "https://gitee.com/demo/pack/blob/main/skills/folder/SKILL.md",
+                |_| {},
+            )?
             .remove(0);
         assert_eq!(choice.name, "review");
         let (payload, record) = api.fetch(&choice.origin)?;
@@ -2152,9 +2171,12 @@ pub(crate) mod tests {
         store.update(&skill, payload.path(), record.clone())?;
         assert_eq!(fs::read_to_string(dest.join("tool.sh"))?, "echo example");
         assert_eq!(store.groups()[0].skills.len(), 1);
-        assert!(api.resolve("https://example.org/demo/pack").is_err());
         assert!(
-            api.resolve("https://github.com/demo/pack/tree/main/missing")
+            api.resolve("https://example.org/demo/pack", |_| {})
+                .is_err()
+        );
+        assert!(
+            api.resolve("https://github.com/demo/pack/tree/main/missing", |_| {})
                 .is_err()
         );
         Ok(())

@@ -89,10 +89,10 @@ impl State {
     pub fn source(&self, skill: &Skill) -> Source<'_> {
         if let Some(record) = self.records.get(&skill.real) {
             Source::Remote(&record.origin)
-        } else if skill.system.is_some() {
-            Source::System
         } else if self.local.contains(&skill.real) {
             Source::Local
+        } else if skill.system.is_some() {
+            Source::System
         } else {
             Source::Unknown
         }
@@ -201,12 +201,9 @@ impl Store {
     }
 
     pub fn set_local(&mut self, skill: &Skill, local: bool) -> Result<()> {
-        ensure!(
-            matches!(self.state.source(skill), Source::Local | Source::Unknown),
-            "This installation already has a source"
-        );
         let mut state = self.state.clone();
         if local {
+            state.records.remove(&skill.real);
             state.local.insert(skill.real.clone());
         } else {
             state.local.remove(&skill.real);

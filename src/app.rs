@@ -53,6 +53,31 @@ enum Intent {
     Install(PathBuf),
     Bind(Skill),
 }
+#[derive(Clone, Copy)]
+enum Wait {
+    Task(&'static str),
+    RemoteSkills {
+        started: Instant,
+        counts: Option<(usize, usize)>,
+    },
+}
+
+fn remote_read_bar(elapsed: Duration, counts: Option<(usize, usize)>) -> String {
+    const WIDTH: usize = 12;
+    if let Some((read, total)) = counts {
+        let filled = read * WIDTH / total;
+        return format!(
+            "[{}{}] {read}/{total}",
+            "#".repeat(filled),
+            "-".repeat(WIDTH - filled)
+        );
+    }
+    let travel = WIDTH - 3;
+    let step = (elapsed.as_millis() / 120 % (2 * travel) as u128) as usize;
+    let left = step.min(2 * travel - step);
+    format!("[{}###{}]", " ".repeat(left), " ".repeat(travel - left))
+}
+
 #[derive(Clone)]
 enum Screen {
     Home,
@@ -65,7 +90,7 @@ enum Screen {
     Details(Skill),
     Delete(Vec<Skill>),
     UpdateAll,
-    Wait(u64, String),
+    Wait(u64, Wait),
     Report(String, Vec<String>),
 }
 struct Frame {
@@ -134,6 +159,7 @@ enum Message {
     Found(Arc<Lookup>, Outcome<Option<Origin>>),
     CollectionHistory((String, String), Option<Arc<Manifests>>),
     Checked(u64, PathBuf, Origin, Outcome<Option<String>>),
+    ReadProgress(u64, Option<(usize, usize)>),
     Choices(u64, Intent, Outcome<Vec<Choice>>),
     Install(u64, PathBuf, String, Outcome<Download>),
     Updates(u64, Vec<(Skill, Outcome<Download>)>, Vec<String>),
@@ -513,20 +539,27 @@ impl App {
         }
     }
 
-    fn wait(&mut self, label: &str) -> u64 {
+    fn wait(&mut self, work: Wait) -> u64 {
         self.ticket += 1;
-        self.push(Screen::Wait(self.ticket, label.into()));
+        self.push(Screen::Wait(self.ticket, work));
         self.ticket
     }
     fn waiting(&self, id: u64) -> bool {
         matches!(&self.frame().screen,Screen::Wait(n,_) if *n==id)
     }
     fn resolve(&mut self, link: String, intent: Intent) {
-        let ticket = self.wait("Reading remote skills…");
+        let ticket = self.wait(Wait::RemoteSkills {
+            started: Instant::now(),
+            counts: None,
+        });
         let forge = self.forge;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = forge.resolve(&link).map_err(|e| format!("{e:#}"));
+            let result = forge
+                .resolve(&link, |counts| {
+                    let _ = tx.send(Message::ReadProgress(ticket, counts));
+                })
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Message::Choices(ticket, intent, result));
         });
     }
@@ -541,7 +574,7 @@ impl App {
                 self.note = format!("Saved the remote origin for {}", skill.name);
             }
             Intent::Install(root) => {
-                let ticket = self.wait("Downloading skill…");
+                let ticket = self.wait(Wait::Task("Downloading skill…"));
                 let forge = self.forge;
                 let tx = self.tx.clone();
                 thread::spawn(move || {
@@ -635,11 +668,11 @@ impl App {
             !jobs.is_empty(),
             "Press Space to select at least one skill to update"
         );
-        let ticket = self.wait(if all {
+        let ticket = self.wait(Wait::Task(if all {
             "Updating all skills…"
         } else {
             "Fetching selected updates…"
-        });
+        }));
         let tx = self.tx.clone();
         let forge = self.forge;
         thread::spawn(move || {
@@ -689,6 +722,13 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    pub fn animating(&self) -> bool {
+        matches!(
+            self.frame().screen,
+            Screen::Wait(_, Wait::RemoteSkills { counts: None, .. })
+        )
     }
 
     fn bind_cached_origins(&mut self) -> Result<bool> {
@@ -854,6 +894,14 @@ impl App {
                 if matches!(self.frame().screen, Screen::UpdateAll) && self.pending_checks() == 0 {
                     self.pop();
                     self.apply_updates(true)?;
+                }
+            }
+            Message::ReadProgress(id, progress) => {
+                if let Screen::Wait(ticket, Wait::RemoteSkills { counts, .. }) =
+                    &mut self.frame_mut().screen
+                    && *ticket == id
+                {
+                    *counts = progress;
                 }
             }
             Message::Choices(id, intent, result) if self.waiting(id) => {
@@ -1140,7 +1188,10 @@ impl App {
                 match field {
                     Field::Link => "Enter a GitHub or Gitee URL".into(),
                     Field::Local => "Enter a local skill path".into(),
-                    Field::Origin(s) => format!("Change origin for {}", s.name),
+                    Field::Origin(s) => {
+                        footer = "Paste a URL or type local  |  Enter Submit  |  Esc Cancel";
+                        format!("Change origin for {}", s.name)
+                    }
                 }
             }
             Screen::Targets(_) => "Install · Choose a destination".into(),
@@ -1170,9 +1221,15 @@ impl App {
                 subtitle = "Updates will start when the remaining checks finish.".into();
                 "Update All".into()
             }
-            Screen::Wait(_, title) => {
+            Screen::Wait(_, work) => {
                 footer = "Esc Cancel";
-                title.clone()
+                match work {
+                    Wait::Task(title) => (*title).into(),
+                    Wait::RemoteSkills { started, counts } => {
+                        subtitle = remote_read_bar(started.elapsed(), *counts);
+                        "Reading remote skills…".into()
+                    }
+                }
             }
             Screen::Report(title, _) => {
                 footer = "↑↓ Scroll  |  Esc Back";
@@ -1391,6 +1448,12 @@ impl App {
                         Intent::Install(self.store.home.join(".agents/skills")),
                     );
                 }
+            }
+            Field::Origin(s) if value.eq_ignore_ascii_case("local") => {
+                self.store.set_local(&s, true)?;
+                self.pop();
+                self.refresh()?;
+                self.note = format!("Marked {} as local", s.name);
             }
             Field::Origin(s) => {
                 crate::origin::parse_link(&value)?;
@@ -1688,6 +1751,28 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[test]
+    fn remote_read_progress_belongs_to_the_active_request() -> Result<()> {
+        let home = tempdir()?;
+        let mut app = App::open(home.path(), Forge { get: fixture })?;
+        let reading = Wait::RemoteSkills {
+            started: Instant::now(),
+            counts: None,
+        };
+        let cancelled = app.wait(reading);
+        key(&mut app, KeyCode::Esc)?;
+        let current = app.wait(reading);
+        app.receive(Message::ReadProgress(cancelled, Some((2, 2))))?;
+        assert!(app.animating());
+        app.receive(Message::ReadProgress(current, Some((1, 3))))?;
+        assert_eq!(app.page().subtitle, "[####--------] 1/3");
+        assert!(!app.animating());
+        key(&mut app, KeyCode::Esc)?;
+        assert_eq!(app.page().subtitle, crate::TAGLINE);
+        Ok(())
+    }
+
     #[test]
     fn keyboard_install_search_change_origin_and_uninstall() -> Result<()> {
         let tmp = tempdir()?;
@@ -2267,6 +2352,45 @@ mod tests {
             app.store.state.records[&later].origin,
             app.store.state.records[&old].origin
         );
+        Ok(())
+    }
+
+    #[test]
+    fn change_origin_can_stop_tracking_an_installed_skill() -> Result<()> {
+        let tmp = tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        let path = local_skill(&home, ".agents/skills/folder")?;
+        fs::write(
+            home.join(".agents/.skill-lock.json"),
+            r#"{"skills":{"folder":{"source":"demo/pack","sourceType":"github","skillPath":"skills/folder/SKILL.md"}}}"#,
+        )?;
+        let api = Forge { get: fixture };
+        let mut app = App::open(&home, api)?;
+        assert!(app.store.state.records.contains_key(&path));
+        choose_row(&mut app, '1')?;
+        key(&mut app, KeyCode::Enter)?;
+        for submit in [false, true] {
+            char_key(&mut app, 'C')?;
+            char_key(&mut app, 'O')?;
+            app.paste(" Local ");
+            if submit {
+                key(&mut app, KeyCode::Enter)?;
+            } else {
+                key(&mut app, KeyCode::Esc)?;
+                assert!(app.store.state.records.contains_key(&path));
+            }
+        }
+        assert_eq!(app.page().rows[0].right, "Local skill");
+        assert!(!app.store.state.records.contains_key(&path));
+        drop(app);
+
+        let mut app = App::open(&home, api)?;
+        let skill = Skill::read(&path)?;
+        assert!(matches!(app.store.state.source(&skill), Source::Local));
+        assert!(app.pending.is_empty());
+        app.start_checks();
+        assert!(app.checks.is_empty());
+        assert_eq!(fs::read_to_string(path.join("SKILL.md"))?, "local version");
         Ok(())
     }
 

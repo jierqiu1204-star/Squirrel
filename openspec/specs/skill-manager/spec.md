@@ -97,7 +97,7 @@ Select an installation directory.
 
 ### Requirement: List 浏览、搜索与修改来源
 
-List 必须（SHALL）支持逐目录浏览、用 `/` 按名称搜索、用 `CO`（Change Origin，依次输入 C、O）设置或更改所选 Skill 的远程来源。
+List 必须（SHALL）支持逐目录浏览、用 `/` 按名称搜索、用 `CO`（Change Origin，依次输入 C、O）为所选 Skill 设置远程来源或标记为本地。
 
 #### Scenario: 查看目录内的 Skill
 
@@ -107,14 +107,14 @@ List 必须（SHALL）支持逐目录浏览、用 `/` 按名称搜索、用 `CO`
 #### Scenario: 工具随附的 Skill
 
 - **WHEN** 安装位于 Codex 的 `.system` 目录、与其中的清单名称及内容完全匹配，或是本机 Skillbox 登记且清单声明 Skillbox 的 `capture-skill`、`import-skill` 辅助项
-- **THEN** 在列表显示“System skill”，详情显示提供方。移入共享目录的已识别副本沿用该标签，启动和手动重试均跳过其自动寻源。用户用 `CO` 单独指定的链接优先显示。
+- **THEN** 在列表显示“System skill”，详情显示提供方。移入共享目录的已识别副本沿用该标签，启动和手动重试均跳过其自动寻源。用户用 `CO` 明确设置的来源或本地标记优先显示。
 - **AND** List 可浏览 Codex 的系统原件。批量更新、归集和移除保持系统原件由 Codex 管理。
 
-#### Scenario: 用户标记自己编写的 Skill
+#### Scenario: 将 Skill 标记为本地
 
-- **WHEN** 用户在来源待确认的 Skill 详情按 `L Mark as local`
-- **THEN** 立即显示 `Local skill`，停止该项的搜索，忽略迟到的结果。修改清单、重新启动或按 `R` 后均沿用标记。Consolidate 移动或复制时保留标记。
-- **AND** 用户再次按 `L Unmark local` 时清除标记，重新检查来源。用 `CO` 成功绑定远程后，链接取代本地标记。
+- **WHEN** 用户按 `CO` 并提交 `local`，或在来源待确认的 Skill 详情按 `L Mark as local`
+- **THEN** 立即显示 `Local skill`，清除该安装的来源跟踪记录，停止搜索和检查更新，忽略迟到的结果。修改清单、重新启动或按 `R` 后均沿用标记。Consolidate 移动或复制时保留标记。
+- **AND** 用户按 `L Unmark local` 可清除标记，由程序重新判断来源。用 `CO` 成功绑定远程后，链接取代本地标记。
 
 #### Scenario: 搜索已安装的 Skill
 
@@ -230,6 +230,12 @@ Install 必须（SHALL）先给出“Import local skill”和“Install from URL
 
 - **WHEN** 链接指向仓库根目录且其中有多个有效 Skill
 - **THEN** 让用户选一个，记录具体子路径。指向单个 Skill 的链接直接使用该 Skill。无有效 Skill 时说明原因并保留已有安装。
+
+#### Scenario: 查看远程 Skill 读取进度
+
+- **WHEN** 用户提交远程链接，界面显示 `Reading remote skills…`
+- **THEN** 标题下方显示单行字符进度条。等候仓库目录时进度条往返滑动，取得目录后按实际读完的 Skill 数量填充，例如 `[####--------] 2/6`。
+- **AND** 读取结束或失败时收起进度条。按 Esc 立即返回，已取消请求的进度不会出现在下一次读取中。
 
 ### Requirement: 跨目录多选
 

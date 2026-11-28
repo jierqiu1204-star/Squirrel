@@ -266,7 +266,7 @@ pub fn run(mut app: App) -> Result<()> {
     let colors = std::env::var_os("NO_COLOR").is_none();
     let mut redraw = true;
     while !app.quit {
-        if app.drain() || redraw {
+        if app.drain() || redraw || app.animating() {
             draw(&mut out, app.page(), terminal::size()?, colors)?;
         }
         redraw = event::poll(Duration::from_millis(120))?;

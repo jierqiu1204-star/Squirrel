@@ -26,7 +26,7 @@ fn run() -> Result<()> {
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!(
-                "Squirrel · {TAGLINE}\n\nUsage\n  squ            Open the interactive menu\n  squ --version  Show the version\n\nUse ↑↓ or 1–5 to select, then press Enter. In List, press / to search\nor C then O to change a skill's remote origin. In skill details,\npress L to mark an unknown skill as local or clear its local mark.\nIn Update, Consolidate, and Remove, use Space to mark skills.\nPress A in Update to update all directories."
+                "Squirrel · {TAGLINE}\n\nUsage\n  squ            Open the interactive menu\n  squ --version  Show the version\n\nUse ↑↓ or 1–5 to select, then press Enter. In List, press / to search.\nPress C then O and enter a URL to change a skill's origin, or type local\nto stop tracking it. In skill details, press L to mark an unknown skill\nas local or clear its local mark.\nIn Update, Consolidate, and Remove, use Space to mark skills.\nPress A in Update to update all directories."
             );
             return Ok(());
         }
