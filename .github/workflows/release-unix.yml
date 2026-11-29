@@ -1,0 +1,76 @@
+name: Build Unix release archives
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: squ-linux-x64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            asset: squ-linux-arm64
+            target: aarch64-unknown-linux-musl
+          - runner: macos-15-intel
+            asset: squ-macos-x64
+            target: x86_64-apple-darwin
+            macos_minimum: "10.12"
+          - runner: macos-15
+            asset: squ-macos-arm64
+            target: aarch64-apple-darwin
+            macos_minimum: "11.0"
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      MACOS_MINIMUM: ${{ matrix.macos_minimum }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Configure the native target
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install --yes musl-tools
+            echo 'RUSTFLAGS=-C linker=musl-gcc -C target-feature=+crt-static' >> "$GITHUB_ENV"
+          else
+            echo "MACOSX_DEPLOYMENT_TARGET=$MACOS_MINIMUM" >> "$GITHUB_ENV"
+          fi
+      - run: cargo test --locked --target "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check and package the executable
+        shell: bash
+        run: |
+          binary="target/$TARGET/release/squ"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          test "$("$binary" --version)" = "squ $version"
+          file "$binary"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            readelf -lW "$binary" > program-headers.txt
+            readelf -dW "$binary" > dynamic-section.txt
+            if grep -qw INTERP program-headers.txt || grep -q '(NEEDED)' dynamic-section.txt; then
+              echo "Expected a statically linked Linux executable" >&2
+              exit 1
+            fi
+          else
+            otool -l "$binary" | awk -v expected="$MACOS_MINIMUM" '
+              ($1 == "minos" || $1 == "version") && ($2 == expected || $2 == expected ".0") { found = 1 }
+              END { exit !found }
+            '
+          fi
+          mkdir package
+          tar -C "$(dirname "$binary")" -czf "$PWD/package/$ASSET.tar.gz" squ
+          test "$(tar -tzf "package/$ASSET.tar.gz")" = squ
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: package/*.tar.gz
+          if-no-files-found: error
