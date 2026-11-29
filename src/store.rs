@@ -1,6 +1,7 @@
 use crate::{
     files::{self, Changes},
-    inventory::{CLAUDE, Group, SHARED, Skill},
+    inventory::{CLAUDE, Group, SHARED, Skill, SourceHint},
+    lookup::{Issue, LookupFailure},
     origin::{Origin, git_origin, parse_link, relative, safe_component},
     platform::{entry_info, link_to},
 };
@@ -26,10 +27,28 @@ pub struct Record {
 #[serde(untagged)]
 pub enum SearchAttempt {
     Miss(String),
-    Incomplete { key: String, reason: String },
+    Incomplete {
+        key: String,
+        #[serde(flatten)]
+        failure: LookupFailure,
+    },
 }
 
 impl SearchAttempt {
+    pub fn issue(&self) -> Issue {
+        match self {
+            Self::Miss(_) => Issue::NoMatch,
+            Self::Incomplete { failure, .. } => failure.issue(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Miss(_) => "No verified match".to_owned(),
+            Self::Incomplete { failure, .. } => failure.summary(),
+        }
+    }
+
     pub fn key(&self) -> &str {
         match self {
             Self::Miss(key) | Self::Incomplete { key, .. } => key,
@@ -104,6 +123,45 @@ pub struct Store {
     pub state: State,
     file: PathBuf,
     lock: fs::File,
+}
+
+fn lock_hint(entry: &serde_json::Value) -> Option<SourceHint> {
+    use crate::inventory::{git_oid, source_ref};
+    if entry["sourceType"] == "local" {
+        return None;
+    }
+    let url = match entry["sourceUrl"].as_str() {
+        Some(url) => url.to_owned(),
+        None if entry["sourceType"]
+            .as_str()
+            .is_none_or(|kind| kind == "github") =>
+        {
+            format!("https://github.com/{}", entry["source"].as_str()?)
+        }
+        None => return None,
+    };
+    let repo = parse_link(&url).ok()?.0;
+    let path = entry["skillPath"].as_str().and_then(|path| {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let dir = path
+            .strip_suffix("/SKILL.md")
+            .unwrap_or(if path == "SKILL.md" { "" } else { path });
+        relative(dir).then_some(dir)
+    });
+    let branch = match entry["ref"].as_str() {
+        Some(name) => source_ref(name)?,
+        None => "",
+    };
+    Some(SourceHint {
+        origin: Origin {
+            repo,
+            branch: branch.to_owned(),
+            path: path.unwrap_or("").to_owned(),
+        },
+        path_known: path.is_some(),
+        tree_sha: None,
+        commit: entry["commit"].as_str().and_then(git_oid),
+    })
 }
 
 impl Drop for Store {
@@ -215,7 +273,7 @@ impl Store {
     pub fn finish_lookup(
         &mut self,
         skill: &Skill,
-        result: Result<Option<Origin>, String>,
+        result: Result<Option<Origin>, LookupFailure>,
     ) -> Result<()> {
         if !matches!(self.state.source(skill), Source::Unknown) {
             return Ok(());
@@ -223,9 +281,9 @@ impl Store {
         let attempt = match result {
             Ok(Some(origin)) => return self.save_origin(skill, origin, true),
             Ok(None) => SearchAttempt::Miss(skill.search_key()),
-            Err(reason) => SearchAttempt::Incomplete {
+            Err(failure) => SearchAttempt::Incomplete {
                 key: skill.search_key(),
-                reason,
+                failure,
             },
         };
         let mut state = self.state.clone();
@@ -252,61 +310,51 @@ impl Store {
     }
 
     pub fn adopt(&mut self, groups: &mut [Group]) -> Result<()> {
-        let lock = fs::read(self.home.join(".agents/.skill-lock.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let read_lock = |path| {
+            fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        };
+        let global = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .and_then(|p| read_lock(p.join("skills/.skill-lock.json")))
+            .or_else(|| read_lock(self.home.join(".agents/.skill-lock.json")));
+        let project = read_lock(self.home.join("skills-lock.json"));
         let mut state = self.state.clone();
         for group in groups {
             for skill in &mut group.skills {
-                if !matches!(state.source(skill), Source::Unknown) {
+                let unknown = matches!(state.source(skill), Source::Unknown);
+                if !unknown
+                    && !state
+                        .records
+                        .get(&skill.real)
+                        .is_some_and(|record| record.automatic)
+                {
                     continue;
                 }
-                let entry = lock.as_ref().and_then(|l| l.get("skills")?.get(&skill.id));
-                let repo = entry.and_then(|entry| {
-                    if entry["sourceType"] == "local" {
-                        return None;
+                let managed = skill.real.starts_with(self.home.join(".agents/skills"));
+                let mut installed = None;
+                for (lock, global_lock) in [(&global, true), (&project, false)] {
+                    let Some(hint) = lock
+                        .as_ref()
+                        .and_then(|data| lock_hint(&data["skills"][&skill.id]))
+                    else {
+                        continue;
+                    };
+                    if managed && global_lock && hint.path_known {
+                        installed = Some(hint.origin.clone());
                     }
-                    let url = entry
-                        .get("sourceUrl")
-                        .and_then(|x| x.as_str())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            if entry
-                                .get("sourceType")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|kind| kind != "github")
-                            {
-                                return None;
-                            }
-                            Some(format!(
-                                "https://github.com/{}",
-                                entry.get("source")?.as_str()?
-                            ))
-                        })?;
-                    Some(parse_link(&url).ok()?.0)
-                });
-                if let Some(repo) = repo
-                    .as_ref()
-                    .filter(|r| r.starts_with("https://github.com/"))
-                {
-                    skill.github_repos.insert(0, repo.clone());
+                    if hint.origin.repo.starts_with("https://github.com/")
+                        && !skill.source_hints.contains(&hint)
+                    {
+                        if !skill.github_repos.contains(&hint.origin.repo) {
+                            skill.github_repos.insert(0, hint.origin.repo.clone());
+                        }
+                        skill.source_hints.push(hint);
+                    }
                 }
-                let locked = || -> Option<Origin> {
-                    if !skill.real.starts_with(self.home.join(".agents/skills")) {
-                        return None;
-                    }
-                    let repo = repo?;
-                    let raw = entry?.get("skillPath")?.as_str()?.trim_start_matches("./");
-                    let path = raw
-                        .strip_suffix("/SKILL.md")
-                        .unwrap_or(if raw == "SKILL.md" { "" } else { raw });
-                    relative(path).then(|| Origin {
-                        repo,
-                        branch: String::new(),
-                        path: path.to_owned(),
-                    })
-                };
-                if let Some(origin) = locked().or_else(|| git_origin(&skill.real)) {
+                if unknown && let Some(origin) = installed.or_else(|| git_origin(&skill.real)) {
                     state.track(&skill.real, origin, false);
                 }
             }
@@ -780,6 +828,7 @@ mod tests {
             .find(|s| s.real == copied)
             .unwrap();
         assert!(matches!(store.state.source(hint), Source::Unknown));
+        assert!(!hint.source_hints[0].path_known);
         assert_eq!(
             hint.github_repos,
             ["https://github.com/another/team-manual"]
@@ -792,6 +841,34 @@ mod tests {
             store.state.records[&published].origin.to_string(),
             "https://github.com/example/collection/tree/HEAD/skills/published"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn project_lock_is_a_path_and_revision_hint_for_detached_copies() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut store = Store::open(tmp.path())?;
+        let copy = put(&store.home, ".claude/skills/custom-name", "detached")?;
+        fs::write(
+            store.home.join("skills-lock.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "skills":{"custom-name":{"sourceType":"github","source":"org/skills","ref":"refs/heads/stable",
+                    "commit":"a".repeat(40),"skillPath":"./skills/published-name/SKILL.md"}}
+            }))?,
+        )?;
+        let mut groups = store.groups();
+        store.adopt(&mut groups)?;
+        let skill = groups
+            .iter()
+            .flat_map(|g| &g.skills)
+            .find(|s| s.real == copy)
+            .unwrap();
+        assert!(matches!(store.state.source(skill), Source::Unknown));
+        let hint = &skill.source_hints[0];
+        assert!(hint.path_known);
+        assert_eq!(hint.origin.path, "skills/published-name");
+        assert_eq!(hint.origin.branch, "stable");
+        assert_eq!(hint.commit, Some("a".repeat(40)));
         Ok(())
     }
 

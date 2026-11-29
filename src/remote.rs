@@ -2,6 +2,7 @@ use crate::{
     files,
     gitskills::GitSkills,
     inventory::{MAX_REPO_HINTS, Skill, declared_name},
+    lookup::{LookupStatus, Stage},
     origin::{Origin, id_for, parse_link, relative, safe_component},
     platform,
     proxy::{self, Route},
@@ -24,7 +25,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
 use url::Url;
@@ -33,6 +34,23 @@ type Stop<'a> = Option<&'a dyn Fn() -> bool>;
 const JSON_OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 const SLOW_TRANSFER_BYTES: &str = "65536";
 const SLOW_TRANSFER_SECONDS: &str = "3";
+
+// Opt-in local diagnostics for measuring a lookup without logging paths or credentials.
+fn trace_lookup(event: impl FnOnce() -> Value) {
+    static FILE: OnceLock<Option<Mutex<fs::File>>> = OnceLock::new();
+    if let Some(file) = FILE.get_or_init(|| {
+        let path = std::env::var_os("SQUIRREL_ORIGIN_TRACE")?;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    }) && let Ok(mut file) = file.lock()
+    {
+        let _ = writeln!(file, "{}", event());
+    }
+}
 
 #[derive(Debug)]
 struct TransportFailure(String);
@@ -119,6 +137,196 @@ fn github_token() -> Option<String> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GitHubStatus {
+    code: u16,
+    retry_at: Option<SystemTime>,
+}
+
+impl GitHubStatus {
+    fn from_headers(headers: &str) -> Option<Self> {
+        // A proxy's CONNECT response and curl retries can precede the final response.
+        let mut lines = headers.rsplit("\nHTTP/").next()?.lines();
+        let code = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+        let mut exhausted = false;
+        let mut reset = None;
+        let mut retry = None;
+        for line in lines.take_while(|line| !line.trim().is_empty()) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let seconds = value.trim().parse::<u64>().ok().map(Duration::from_secs);
+            if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                exhausted = value.trim() == "0";
+            }
+            if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+                reset = seconds.and_then(|s| UNIX_EPOCH.checked_add(s));
+            }
+            if name.eq_ignore_ascii_case("retry-after") {
+                retry = seconds.and_then(|s| SystemTime::now().checked_add(s));
+            }
+        }
+        let limited = code == 429 || (code == 403 && (exhausted || retry.is_some()));
+        let retry_at = limited.then(|| {
+            retry
+                .or(reset)
+                .unwrap_or_else(|| SystemTime::now() + Duration::from_secs(60))
+        });
+        Some(Self { code, retry_at })
+    }
+}
+
+impl std::fmt::Display for GitHubStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(until) = self.retry_at {
+            write!(
+                f,
+                "GitHub API rate limit (HTTP {}), retry in {}s",
+                self.code,
+                until
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default()
+                    .as_secs()
+            )
+        } else {
+            write!(f, "GitHub API returned error: {}", self.code)
+        }
+    }
+}
+impl std::error::Error for GitHubStatus {}
+
+static ANONYMOUS_RESET: Mutex<[Option<SystemTime>; 2]> = Mutex::new([None; 2]);
+static GH_LOGGED_OUT: AtomicBool = AtomicBool::new(false);
+
+fn gh_executable() -> Option<&'static Path> {
+    static EXE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let path = std::env::var_os("PATH")?;
+        let name = if cfg!(windows) { "gh.exe" } else { "gh" };
+        std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    })
+    .as_deref()
+    .filter(|_| !GH_LOGGED_OUT.load(Ordering::Relaxed))
+}
+
+fn gh_json(executable: &Path, url: &Url, stop: Stop<'_>, route: &Route) -> Result<Value> {
+    ensure!(
+        url.origin().ascii_serialization() == "https://api.github.com"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !url.path().starts_with("//")
+            && url.fragment().is_none(),
+        "Invalid GitHub API endpoint"
+    );
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "GET",
+            &url[url::Position::BeforePath..url::Position::AfterQuery],
+        ])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_DEBUG")
+        .stdin(Stdio::null());
+    route.apply(&mut command);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let done = || stop.is_some_and(|end| end()) || Instant::now() >= deadline;
+    let out = capture_command(&mut command, Some(&done), Some(JSON_OUTPUT_LIMIT))?;
+    trace_lookup(
+        || serde_json::json!({"event":"gh-api","ok":out.status.success(),"route":route.label()}),
+    );
+    if !out.status.success() {
+        let reason = String::from_utf8_lossy(&out.stderr);
+        if reason.contains("gh auth login") || reason.contains("not logged") {
+            GH_LOGGED_OUT.store(true, Ordering::Relaxed);
+        }
+        if [
+            "dial tcp",
+            "connectex:",
+            "proxyconnect",
+            "i/o timeout",
+            "TLS handshake timeout",
+        ]
+        .iter()
+        .any(|s| reason.contains(s))
+        {
+            return Err(TransportFailure(format!("GitHub CLI · {}", reason.trim())).into());
+        }
+        bail!("GitHub CLI · {}", reason.trim());
+    }
+    serde_json::from_slice(&out.stdout).context("GitHub CLI returned invalid JSON")
+}
+
+fn github_json(
+    url: &Url,
+    token: Option<&str>,
+    stop: Stop<'_>,
+    route: &Route,
+    attempt: RouteAttempt,
+) -> Result<Value> {
+    let bucket = usize::from(url.path().starts_with("/search/"));
+    let reset = ANONYMOUS_RESET.lock().unwrap()[bucket];
+    if token.is_none()
+        && let Some(until) = reset.filter(|end| *end > SystemTime::now())
+    {
+        let status = GitHubStatus {
+            code: 403,
+            retry_at: Some(until),
+        };
+        return match gh_executable() {
+            Some(gh) => gh_json(gh, url, stop, route).context(status),
+            None => Err(status.into()),
+        };
+    }
+    if token.is_none()
+        && url.path() == "/search/code"
+        && let Some(gh) = gh_executable()
+    {
+        return gh_json(gh, url, stop, route);
+    }
+    let result = request_json(url, token, stop, route, attempt);
+    if cfg!(windows)
+        && let Err(error) = &result
+        && let Some(transport) = error.downcast_ref::<TransportFailure>()
+        && schannel_cannot_check_revocation(&transport.0)
+        && !stop.is_some_and(|end| end())
+        && let Some(gh) = gh_executable()
+    {
+        return gh_json(gh, url, stop, route).with_context(|| error.to_string());
+    }
+    if let Err(error) = &result
+        && let Some(status) = error.downcast_ref::<GitHubStatus>()
+    {
+        if token.is_none()
+            && let Some(reset) = status.retry_at
+        {
+            ANONYMOUS_RESET.lock().unwrap()[bucket] = Some(reset);
+        }
+        if (status.retry_at.is_some() || matches!(status.code, 401 | 404))
+            && !stop.is_some_and(|end| end())
+            && let Some(gh) = gh_executable()
+        {
+            match gh_json(gh, url, stop, route) {
+                Ok(value) => return Ok(value),
+                Err(gh_error) if status.code != 404 => return Err(gh_error.context(*status)),
+                Err(_) => {}
+            }
+        }
+    }
+    result
+}
+
 fn public_json(url: &Url, stop: Stop<'_>) -> Result<Value> {
     let host = url.host_str().context("Missing service hostname")?;
     let token = match host {
@@ -130,29 +338,77 @@ fn public_json(url: &Url, stop: Stop<'_>) -> Result<Value> {
         .as_deref()
         .filter(|token| !token.is_empty() && !token.chars().any(char::is_control));
     routed(host, stop, |route, attempt| {
-        request_json(url, token, stop, route, attempt)
+        if host == "api.github.com" {
+            github_json(url, token, stop, route, attempt)
+        } else {
+            request_json(url, token, stop, route, attempt)
+        }
     })
-}
-
-#[cfg(windows)]
-fn private_windows_tls() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let executable = std::env::current_exe().ok()?;
-    let directory = executable.parent()?.join("tls");
-    let helper = directory.join("curl.exe");
-    let ca_file = directory.join("windows-trusted-roots.pem");
-    (helper.is_file() && ca_file.is_file()).then_some((helper, ca_file))
 }
 
 fn curl_command() -> Command {
     #[cfg(windows)]
-    if let Some((helper, ca_file)) = private_windows_tls() {
-        let mut command = Command::new(helper);
-        command.args(["-q", "--ca-native", "--cacert"]).arg(ca_file);
-        return command;
-    }
-    let mut command = Command::new("curl");
+    let curl = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|root| root.join("System32/curl.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "curl.exe".into());
+    #[cfg(not(windows))]
+    let curl = "curl";
+    let mut command = Command::new(curl);
     command.arg("-q");
     command
+}
+
+fn schannel_cannot_check_revocation(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("schannel:")
+        && [
+            "crypt_e_no_revocation_check",
+            "0x80092012",
+            "crypt_e_revocation_offline",
+            "0x80092013",
+        ]
+        .iter()
+        .any(|code| message.contains(code))
+}
+
+fn curl_output(
+    mut command: Command,
+    url: &Url,
+    token: Option<&str>,
+    stop: Stop<'_>,
+    limit: u64,
+) -> Result<Output> {
+    let request = |command: &mut Command| {
+        if let Some(token) = token {
+            let mut headers = tempfile::tempfile()?;
+            writeln!(headers, "Authorization: Bearer {token}")?;
+            headers.rewind()?;
+            command.stdin(headers);
+        } else {
+            command.stdin(Stdio::null());
+        }
+        capture_command(command, stop, Some(limit))
+    };
+    let first = request(&mut command)?;
+    if cfg!(windows)
+        && url.scheme() == "https"
+        && matches!(first.status.code(), Some(35 | 60))
+        && schannel_cannot_check_revocation(&String::from_utf8_lossy(&first.stderr))
+        && !stop.is_some_and(|done| done())
+    {
+        command.arg("--ssl-revoke-best-effort");
+        let retry = request(&mut command)?;
+        trace_lookup(|| serde_json::json!({"event":"schannel-retry","exit":retry.status.code()}));
+        if retry.status.code() == Some(2)
+            && String::from_utf8_lossy(&retry.stderr).contains("ssl-revoke-best-effort")
+        {
+            return Ok(first);
+        }
+        return Ok(retry);
+    }
+    Ok(first)
 }
 
 fn fetch_gitskills(url: &Url, limit: u64, stop: Stop<'_>) -> Result<Option<Vec<u8>>> {
@@ -193,7 +449,7 @@ fn fetch_gitskills(url: &Url, limit: u64, stop: Stop<'_>) -> Result<Option<Vec<u
             // The configured index accepts HTTP only on an explicit IP loopback origin.
             command.args(["--noproxy", "*"]);
         }
-        let output = capture_command(&mut command, stop, Some(limit))?;
+        let output = curl_output(command, url, None, stop, limit)?;
         if output.status.success() {
             return Ok(Some(output.stdout));
         }
@@ -253,7 +509,7 @@ fn request_json(
             "--speed-time",
             SLOW_TRANSFER_SECONDS,
         ]);
-    } else if attempt == RouteAttempt::Only {
+    } else if attempt == RouteAttempt::Only && host != "api.github.com" {
         command.args([
             "--retry",
             "1",
@@ -264,21 +520,25 @@ fn request_json(
         ]);
     }
     route.apply(&mut command);
-    if let Some(token) = token {
-        let mut headers = tempfile::tempfile()?;
-        writeln!(headers, "Authorization: Bearer {token}")?;
-        headers.rewind()?;
-        command.stdin(headers);
-    } else {
-        command.stdin(Stdio::null());
-    }
-    let result = capture_command(&mut command, stop, Some(JSON_OUTPUT_LIMIT))
+    let mut response_headers = tempfile::NamedTempFile::new()?;
+    command.arg("--dump-header").arg(response_headers.path());
+    let result = curl_output(command, url, token, stop, JSON_OUTPUT_LIMIT)
         .context("Could not read the remote API")?;
     if !result.status.success() {
         let message = format!(
             "{host} · {}",
             String::from_utf8_lossy(&result.stderr).trim()
         );
+        if host == "api.github.com" && result.status.code() == Some(22) {
+            let mut bytes = Vec::new();
+            response_headers
+                .as_file_mut()
+                .take(64 * 1024)
+                .read_to_end(&mut bytes)?;
+            if let Some(status) = GitHubStatus::from_headers(&String::from_utf8_lossy(&bytes)) {
+                return Err(anyhow::Error::new(status).context(message));
+            }
+        }
         if result.status.code() == Some(63) {
             return Err(ResponseTooLarge(JSON_OUTPUT_LIMIT).into());
         }
@@ -304,6 +564,29 @@ mod transport_tests {
     fn two_routes() -> Vec<Route> {
         let route = proxy::routes_for("localhost").remove(0);
         vec![route.clone(), route]
+    }
+
+    #[test]
+    fn windows_tls_and_github_auth_retries_have_specific_causes() {
+        assert!(schannel_cannot_check_revocation(
+            "schannel: CRYPT_E_NO_REVOCATION_CHECK (0x80092012)"
+        ));
+        for error in [
+            "schannel: CRYPT_E_REVOKED",
+            "schannel: CERT_E_CN_NO_MATCH",
+            "schannel: CERT_E_UNTRUSTEDROOT",
+        ] {
+            assert!(!schannel_cannot_check_revocation(error));
+        }
+        let denied = GitHubStatus::from_headers("HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
+        assert!(denied.retry_at.is_none());
+        let limited = GitHubStatus::from_headers("HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1800000000\r\n\r\n").unwrap();
+        assert_eq!(limited.code, 403);
+        assert!(api_unavailable(&anyhow!(limited)));
+        assert_eq!(
+            limited.retry_at,
+            Some(UNIX_EPOCH + Duration::from_secs(1800000000))
+        );
     }
 
     #[test]
@@ -419,6 +702,7 @@ struct Node {
 pub struct Catalog {
     repo: String,
     branch: String,
+    root_sha: Option<String>,
     nodes: Vec<Node>,
     git: Option<TempDir>,
     history_complete: bool,
@@ -530,7 +814,7 @@ impl Catalog {
         Ok(catalog)
     }
     fn git_tree(repo: &str, branch: &str, tmp: TempDir, rev: &str, stop: Stop<'_>) -> Result<Self> {
-        let tree = run_git(tmp.path(), &["ls-tree", "-r", "-z", rev], stop)?;
+        let tree = run_git(tmp.path(), &["ls-tree", "-rt", "-z", rev], stop)?;
         let mut nodes = Vec::new();
         for item in tree.split(|c| *c == 0).filter(|b| !b.is_empty()) {
             let (header, path) = std::str::from_utf8(item)?
@@ -545,9 +829,16 @@ impl Catalog {
             });
         }
         nodes.sort_by(|a, b| a.path.cmp(&b.path));
+        let root_sha = if nodes.iter().any(|node| node.path == "SKILL.md") {
+            let oid = run_git(tmp.path(), &["rev-parse", &format!("{rev}^{{tree}}")], stop)?;
+            Some(std::str::from_utf8(&oid)?.trim().to_owned())
+        } else {
+            None
+        };
         Ok(Self {
             repo: repo.into(),
             branch: branch.into(),
+            root_sha,
             nodes,
             git: Some(tmp),
             history_complete: false,
@@ -783,16 +1074,19 @@ fn run_git(dir: &Path, args: &[&str], stop: Stop<'_>) -> Result<Vec<u8>> {
         && let Some(host) = url.host_str()
     {
         return routed(host, stop, |route, attempt| {
-            run_git_command(
-                dir,
-                args,
-                stop,
-                Some(route),
-                attempt == RouteAttempt::WithFallback,
-            )
+            retry_git_tls(stop, |ca_file| {
+                run_git_command(
+                    dir,
+                    args,
+                    stop,
+                    Some(route),
+                    attempt == RouteAttempt::WithFallback,
+                    ca_file,
+                )
+            })
         });
     }
-    run_git_command(dir, args, stop, None, false)
+    run_git_command(dir, args, stop, None, false, None)
 }
 
 fn clone_git_repository(repo: &str, args: &[&str], stop: Stop<'_>) -> Result<TempDir> {
@@ -801,16 +1095,46 @@ fn clone_git_repository(repo: &str, args: &[&str], stop: Stop<'_>) -> Result<Tem
     let mut args = args.to_vec();
     args.extend(["--", repo, "."]);
     routed(host, stop, |route, attempt| {
-        let dir = tempfile::tempdir()?;
-        run_git_command(
-            dir.path(),
-            &args,
-            stop,
-            Some(route),
-            attempt == RouteAttempt::WithFallback,
-        )?;
-        Ok(dir)
+        retry_git_tls(stop, |ca_file| {
+            let dir = tempfile::tempdir()?;
+            run_git_command(
+                dir.path(),
+                &args,
+                stop,
+                Some(route),
+                attempt == RouteAttempt::WithFallback,
+                ca_file,
+            )?;
+            Ok(dir)
+        })
     })
+}
+
+fn retry_git_tls<T>(stop: Stop<'_>, attempt: impl Fn(Option<&Path>) -> Result<T>) -> Result<T> {
+    let result = attempt(None);
+    #[cfg(windows)]
+    if !stop.is_some_and(|done| done())
+        && result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<TransportFailure>())
+            .is_some_and(|error| schannel_cannot_check_revocation(&error.0))
+    {
+        let roots = match crate::windows_git::native_roots() {
+            Ok(roots) => roots,
+            Err(error) => {
+                return result.context(format!(
+                    "Could not prepare Windows trust for Git: {error:#}"
+                ));
+            }
+        };
+        let retried = attempt(Some(roots.path()));
+        trace_lookup(|| serde_json::json!({"event":"git-tls-retry","ok":retried.is_ok()}));
+        return retried;
+    }
+    #[cfg(not(windows))]
+    let _ = stop;
+    result
 }
 
 fn git_transport_failure(message: &str) -> bool {
@@ -851,6 +1175,7 @@ fn run_git_command(
     stop: Stop<'_>,
     route: Option<&Route>,
     can_switch: bool,
+    ca_file: Option<&Path>,
 ) -> Result<Vec<u8>> {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let (speed, seconds) = if can_switch {
@@ -859,24 +1184,19 @@ fn run_git_command(
         ("1000", "15")
     };
     let mut command = Command::new("git");
-    #[cfg(windows)]
-    if route.is_some()
-        && let Some((_, ca_file)) = private_windows_tls()
-    {
-        // Git uses a separate TLS stack. Keep the CA override scoped to this HTTPS child.
-        let mut ca_setting = std::ffi::OsString::from("http.sslCAInfo=");
-        ca_setting.push(ca_file);
+    if let Some(ca_file) = ca_file {
+        // Git has its own HTTPS client. Apply Windows trust to this child only.
+        for setting in ["http.sslCAInfo=", "http.proxySSLCAInfo="] {
+            let mut argument = std::ffi::OsString::from(setting);
+            argument.push(ca_file);
+            command.arg("-c").arg(argument);
+        }
         command
-            .args([
-                "-c",
-                "http.sslBackend=openssl",
-                "-c",
-                "http.sslVerify=true",
-                "-c",
-            ])
-            .arg(ca_setting)
+            .args(["-c", "http.sslBackend=openssl", "-c", "http.sslVerify=true"])
             .env_remove("GIT_SSL_NO_VERIFY")
-            .env_remove("GIT_SSL_CAINFO");
+            .env_remove("GIT_SSL_CAINFO")
+            .env_remove("GIT_SSL_CAPATH")
+            .env_remove("GIT_PROXY_SSL_CAINFO");
     }
     command
         .current_dir(dir)
@@ -912,7 +1232,11 @@ fn run_git_command(
 }
 
 fn api_unavailable(error: &anyhow::Error) -> bool {
-    if error.is::<TransportFailure>() {
+    if error.is::<TransportFailure>()
+        || error
+            .downcast_ref::<GitHubStatus>()
+            .is_some_and(|status| matches!(status.code, 403 | 429 | 500..=599))
+    {
         return true;
     }
     let message = format!("{error:#}");
@@ -989,6 +1313,7 @@ impl Forge {
         Ok(Catalog {
             repo: repo.to_owned(),
             branch,
+            root_sha: data["sha"].as_str().map(str::to_owned),
             nodes,
             git: None,
             history_complete: false,
@@ -1206,6 +1531,7 @@ pub struct Manifests {
     repo: String,
     branch: String,
     tips: HashMap<String, Vec<String>>,
+    skill_trees: HashMap<String, String>,
     past: HashMap<String, Option<String>>,
     historical: bool,
     loading_history: Mutex<()>,
@@ -1215,8 +1541,28 @@ impl Manifests {
     fn from_catalog(cat: &Catalog, done: &dyn Fn() -> bool) -> Result<Self> {
         let mut versions = HashMap::new();
         let mut tips: HashMap<String, Vec<String>> = HashMap::new();
+        let mut skill_trees = HashMap::new();
         for n in cat.manifests("", true) {
             ensure!(relative(&n.path), "Invalid remote skill path");
+            let parent = n
+                .path
+                .strip_suffix("/SKILL.md")
+                .or_else(|| (n.path == "SKILL.md").then_some(""));
+            if let Some(parent) = parent {
+                let sha = if parent.is_empty() {
+                    cat.root_sha.as_ref()
+                } else {
+                    cat.nodes
+                        .binary_search_by(|node| node.path.as_str().cmp(parent))
+                        .ok()
+                        .map(|i| &cat.nodes[i])
+                        .filter(|node| node.kind == "tree")
+                        .map(|node| &node.sha)
+                };
+                if let Some(sha) = sha {
+                    skill_trees.insert(parent.to_owned(), sha.clone());
+                }
+            }
             tips.entry(n.sha.clone()).or_default().push(n.path.clone());
             versions.insert(n.path.clone(), HashSet::new());
         }
@@ -1257,21 +1603,78 @@ impl Manifests {
             repo: cat.repo.clone(),
             branch: cat.branch.clone(),
             tips,
+            skill_trees,
             past,
             historical: cat.history_complete,
             loading_history: Mutex::new(()),
         })
     }
 
-    pub fn needs_history(&self, oid: &str) -> bool {
-        !self.historical && !self.tips.is_empty() && !self.tips.contains_key(oid)
+    fn recorded_origin(
+        &self,
+        skill: &Skill,
+        hint: &crate::inventory::SourceHint,
+    ) -> Option<Origin> {
+        let origin = &hint.origin;
+        if !origin.repo.eq_ignore_ascii_case(&self.repo)
+            || !(origin.branch.is_empty()
+                || origin.branch == "HEAD"
+                || origin.branch == self.branch)
+        {
+            return None;
+        }
+        if hint.tree_sha.is_some() && self.skill_trees.get(&origin.path) == hint.tree_sha.as_ref() {
+            return Some(Origin {
+                branch: self.branch.clone(),
+                ..origin.clone()
+            });
+        }
+        if hint.path_known {
+            let manifest = if origin.path.is_empty() {
+                "SKILL.md".to_owned()
+            } else if origin.path.ends_with(".md") {
+                origin.path.clone()
+            } else {
+                format!("{}/SKILL.md", origin.path)
+            };
+            if skill
+                .fingerprints()
+                .filter_map(|oid| self.tips.get(oid))
+                .any(|paths| paths.contains(&manifest))
+            {
+                return Some(Origin {
+                    branch: self.branch.clone(),
+                    ..origin.clone()
+                });
+            }
+        }
+        self.origin(skill)
+            .filter(|found| !hint.path_known || origin.path == found.path)
     }
 
-    pub fn origin(&self, oid: &str) -> Option<Origin> {
-        let file = match self.tips.get(oid).map(Vec::as_slice) {
-            Some([file]) => file.as_str(),
-            Some(_) => return None,
-            None => self.past.get(oid)?.as_deref()?,
+    pub fn needs_history(&self, skill: &Skill) -> bool {
+        !self.historical
+            && !self.tips.is_empty()
+            && !skill.fingerprints().any(|oid| self.tips.contains_key(oid))
+    }
+
+    pub fn origin(&self, skill: &Skill) -> Option<Origin> {
+        let mut tips = skill
+            .fingerprints()
+            .filter_map(|oid| self.tips.get(oid))
+            .flatten();
+        let file = if let Some(first) = tips.next() {
+            if tips.any(|path| path != first) {
+                return None;
+            }
+            first.as_str()
+        } else {
+            let mut past = skill.fingerprints().filter_map(|oid| self.past.get(oid));
+            let first = past.next()?.as_deref()?;
+            if past.any(|path| path.as_deref() != Some(first)) {
+                return None;
+            }
+            first
         };
         let path = if file == "SKILL.md" {
             ""
@@ -1364,6 +1767,7 @@ fn admit(checked: &mut Vec<Repository>, repo: &Repository) -> bool {
 #[derive(Default)]
 struct SearchCache {
     manifests: BTreeMap<Repository, Arc<Manifests>>,
+    recorded_history: HashMap<(String, crate::inventory::SourceHint), Origin>,
     loading_trees: HashMap<Repository, Arc<Mutex<()>>>,
     stars: HashMap<String, Option<u64>>,
     default_branches: HashMap<String, String>,
@@ -1385,6 +1789,19 @@ fn lookup_lock<'a>(
 }
 
 impl SearchCache {
+    fn recorded_origin(&self, skill: &Skill) -> Option<Origin> {
+        skill.source_hints.iter().find_map(|hint| {
+            self.manifests
+                .values()
+                .find_map(|index| index.recorded_origin(skill, hint))
+                .or_else(|| {
+                    self.recorded_history
+                        .get(&(skill.manifest_oid.clone(), hint.clone()))
+                        .cloned()
+                })
+        })
+    }
+
     fn rank(&self, repo: &str) -> (Reverse<Option<u64>>, String) {
         let name = repo.to_ascii_lowercase();
         (Reverse(self.stars.get(&name).copied().flatten()), name)
@@ -1401,6 +1818,7 @@ impl SearchCache {
 #[derive(Clone)]
 pub struct Search {
     forge: Forge,
+    status: Option<Arc<LookupStatus>>,
     cache: Arc<Mutex<SearchCache>>,
     code_search: bool,
     tip: GitCatalog,
@@ -1409,11 +1827,31 @@ pub struct Search {
 }
 
 impl Search {
+    pub fn tracking(&self, status: Arc<LookupStatus>) -> Self {
+        Self {
+            status: Some(status),
+            ..self.clone()
+        }
+    }
+
+    fn observe<T>(
+        &self,
+        stage: Stage,
+        resource: &str,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match &self.status {
+            Some(status) => status.observe(stage, resource, work),
+            None => work(),
+        }
+    }
+
     pub fn new(forge: Forge) -> Self {
         Self {
             forge,
+            status: None,
             cache: Arc::default(),
-            code_search: github_token().is_some(),
+            code_search: github_token().is_some() || (!cfg!(test) && gh_executable().is_some()),
             tip: Catalog::git_tip,
             history: Catalog::git_history,
             gitskills: if cfg!(test) {
@@ -1425,23 +1863,26 @@ impl Search {
     }
 
     pub fn uses_code_search(&self) -> bool {
-        self.code_search
+        self.code_search && (!GH_LOGGED_OUT.load(Ordering::Relaxed) || github_token().is_some())
     }
 
-    pub fn cached_origin(&self, oid: &str, previous: Option<&Origin>) -> Option<Origin> {
+    pub fn cached_origin(&self, skill: &Skill, previous: Option<&Origin>) -> Option<Origin> {
         let cache = self.cache.lock().unwrap();
+        if let Some(origin) = cache.recorded_origin(skill) {
+            return Some(origin);
+        }
         if let Some(old) = previous
             && !cache
                 .manifests
                 .values()
-                .any(|index| index.origin(oid).is_some_and(|found| old.tracks(&found)))
+                .any(|index| index.origin(skill).is_some_and(|found| old.tracks(&found)))
         {
             return None;
         }
         cache
             .manifests
             .values()
-            .filter_map(|index| index.origin(oid))
+            .filter_map(|index| index.origin(skill))
             .min_by_key(|o| (cache.rank(&o.repo), o.branch.clone(), o.path.clone()))
     }
 
@@ -1498,12 +1939,15 @@ impl Search {
         Some(index)
     }
 
-    pub fn confirmed_collection_origin(&self, oid: &str) -> Option<Origin> {
+    pub fn confirmed_collection_origin(&self, skill: &Skill) -> Option<Origin> {
         let cache = self.cache.lock().unwrap();
+        if !skill.source_hints.is_empty() {
+            return cache.recorded_origin(skill);
+        }
         cache
             .confirmed_collections
             .iter()
-            .filter_map(|key| cache.manifests.get(key)?.origin(oid))
+            .filter_map(|key| cache.manifests.get(key)?.origin(skill))
             .min_by_key(|o| (cache.rank(&o.repo), o.branch.clone(), o.path.clone()))
     }
 
@@ -1548,7 +1992,11 @@ impl Search {
         if let Some(full) = cached() {
             return Ok(full);
         }
-        let cat = (self.history)(&index.repo, &index.branch, done)?;
+        let cat = self.observe(
+            Stage::History,
+            &format!("{}#{}", index.repo, index.branch),
+            || (self.history)(&index.repo, &index.branch, done),
+        )?;
         self.remember(&key, &cat, done)
     }
 
@@ -1627,12 +2075,16 @@ impl Search {
             // A failed tree request already contributed its error in the first pass.
             return Ok(());
         } else {
-            self.load_tree(candidate, done)?
+            self.observe(
+                Stage::Repository,
+                &format!("{}#{}", candidate.0, candidate.1),
+                || self.load_tree(candidate, done),
+            )?
         };
         if !index.tips.is_empty() {
             self.ensure_stars(&candidate.0, done);
         }
-        if history && index.needs_history(&skill.manifest_oid) {
+        if history && index.needs_history(skill) {
             self.with_history(&index, done)?;
         }
         Ok(())
@@ -1669,13 +2121,13 @@ impl Search {
             if done() {
                 break;
             }
-            if let Some(best) = self.cached_origin(&skill.manifest_oid, None)
+            if let Some(best) = self.cached_origin(skill, None)
                 && self.outranks(&best.repo, &candidate.0)
             {
                 continue;
             }
             let index = self.cache.lock().unwrap().manifests.get(candidate).cloned();
-            let Some(index) = index.filter(|index| index.needs_history(&skill.manifest_oid)) else {
+            let Some(index) = index.filter(|index| index.needs_history(skill)) else {
                 continue;
             };
             let result = if trusted(candidate) {
@@ -1749,7 +2201,7 @@ impl Search {
             &done,
             &mut error,
         );
-        match self.cached_origin(&skill.manifest_oid, None) {
+        match self.cached_origin(skill, None) {
             Some(origin) => Ok(Some(origin)),
             None => error.map_or(Ok(None), Err),
         }
@@ -1779,7 +2231,9 @@ impl Search {
                 .append_pair("sort", "stars")
                 .append_pair("order", "desc");
         }
-        (self.forge.get)(&url, Some(done))
+        self.observe(Stage::GitHubSearch, url.as_str(), || {
+            (self.forge.get)(&url, Some(done))
+        })
     }
 
     fn candidates(
@@ -1804,8 +2258,10 @@ impl Search {
             let full = repo["full_name"]
                 .as_str()
                 .context("Missing GitHub repository name")?;
-            let same_blob =
-                index == Index::Code && row["sha"].as_str() == Some(&skill.manifest_oid);
+            let same_blob = index == Index::Code
+                && row["sha"]
+                    .as_str()
+                    .is_some_and(|sha| skill.fingerprints().any(|oid| oid == sha));
             let path = row["path"].as_str();
             let same_dir = row["path"]
                 .as_str()
@@ -1872,7 +2328,7 @@ impl Search {
         match (self.forge.get)(&url, Some(&path_done)) {
             Ok(value) => value["sha"]
                 .as_str()
-                .is_some_and(|sha| sha != skill.manifest_oid),
+                .is_some_and(|sha| !skill.fingerprints().any(|oid| oid == sha)),
             Err(error) => format!("{error:#}").contains("returned error: 404"),
         }
     }
@@ -1886,7 +2342,7 @@ impl Search {
     ) -> Result<()> {
         let name = repository.0.to_ascii_lowercase();
         if stale_paths.contains(&name)
-            && let Some(best) = self.cached_origin(&skill.manifest_oid, None)
+            && let Some(best) = self.cached_origin(skill, None)
         {
             self.ensure_stars(&repository.0, done);
             let cache = self.cache.lock().unwrap();
@@ -1923,7 +2379,7 @@ impl Search {
                     error.get_or_insert_with(|| anyhow!("GitHub candidate search timed out"));
                     break;
                 }
-                if index == Index::Code && !self.code_search {
+                if index == Index::Code && !self.uses_code_search() {
                     continue;
                 }
                 // Overlap the commit index with the two README searches, but admit candidates in order.
@@ -1983,17 +2439,48 @@ impl Search {
         (hits, error)
     }
 
-    fn gitskills_candidates(&self, skill: &Skill, done: &dyn Fn() -> bool) -> Vec<Candidate> {
+    fn gitskills_candidates(
+        &self,
+        skill: &Skill,
+        done: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Candidate> {
         let Some(index) = &self.gitskills else {
             return Vec::new();
         };
         let deadline = Instant::now() + Duration::from_secs(3);
         let stop = || done() || Instant::now() >= deadline;
-        let Ok(hits) = index.lookup(&skill.manifest_oid, |url, limit| {
-            fetch_gitskills(url, limit, Some(&stop))
-        }) else {
-            return Vec::new();
+        let lookup = |oid: &str| {
+            let hits = self.observe(Stage::Fingerprint, oid, || {
+                index
+                    .lookup(oid, |url, limit| fetch_gitskills(url, limit, Some(&stop)))
+                    .map_err(|e| {
+                        if !done()
+                            && Instant::now() >= deadline
+                            && e.to_string().contains("Origin lookup stopped")
+                        {
+                            anyhow!("GitSkills index request exceeded its 3s budget")
+                        } else {
+                            e
+                        }
+                    })
+            });
+            trace_lookup(|| {
+                serde_json::json!({"event":"fingerprint","oid":oid,
+                "candidates":hits.as_ref().ok().map(Vec::len)})
+            });
+            hits.unwrap_or_default()
         };
+        let hits = thread::scope(|scope| {
+            let lf = skill
+                .lf_oid
+                .as_deref()
+                .map(|oid| scope.spawn(move || lookup(oid)));
+            let mut hits = lookup(&skill.manifest_oid);
+            if let Some(lf) = lf {
+                hits.extend(lf.join().unwrap());
+            }
+            hits
+        });
         self.rank_gitskills(hits)
     }
 
@@ -2028,6 +2515,66 @@ impl Search {
             .collect()
     }
 
+    fn recorded_history(
+        &self,
+        skill: &Skill,
+        hint: &crate::inventory::SourceHint,
+        current: &Manifests,
+        done: &dyn Fn() -> bool,
+    ) -> Option<Origin> {
+        // Keep tracking the declared ref, and require that the skill still lives there.
+        if done() || !hint.path_known || !current.skill_trees.contains_key(&hint.origin.path) {
+            return None;
+        }
+        let revisions = if let Some(commit) = &hint.commit {
+            vec![commit.clone()]
+        } else if hint.tree_sha.is_some() {
+            let mut url = endpoint(&current.repo, &["commits"]).ok()?;
+            url.query_pairs_mut()
+                .append_pair("sha", &current.branch)
+                .append_pair("per_page", "4");
+            if !hint.origin.path.is_empty() {
+                url.query_pairs_mut().append_pair("path", &hint.origin.path);
+            }
+            // The most recent change to this path already produced the checked tip.
+            self.observe(Stage::History, url.as_str(), || {
+                (self.forge.get)(&url, Some(done))
+            })
+            .ok()?
+            .as_array()?
+            .iter()
+            .skip(1)
+            .take(3)
+            .filter_map(|row| crate::inventory::git_oid(row["sha"].as_str()?))
+            .collect()
+        } else {
+            return None;
+        };
+        for rev in revisions {
+            if done() {
+                break;
+            }
+            let Ok(mut tree) =
+                self.observe(Stage::History, &format!("{}#{}", current.repo, rev), || {
+                    self.forge.catalog_http(&current.repo, &rev, Some(done))
+                })
+            else {
+                continue;
+            };
+            tree.branch.clone_from(&current.branch);
+            let index = Manifests::from_catalog(&tree, done).ok()?;
+            if let Some(origin) = index.recorded_origin(skill, hint) {
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .recorded_history
+                    .insert((skill.manifest_oid.clone(), hint.clone()), origin.clone());
+                return Some(origin);
+            }
+        }
+        None
+    }
+
     pub fn discover(
         &self,
         skill: &Skill,
@@ -2035,8 +2582,31 @@ impl Search {
         previous: Option<&Origin>,
         done: impl Fn() -> bool + Sync,
     ) -> Result<Option<Origin>> {
+        if !skill.source_hints.is_empty() {
+            if let Some(origin) = self.cache.lock().unwrap().recorded_origin(skill) {
+                return Ok(Some(origin));
+            }
+            let deadline = Instant::now() + TREE_API_BUDGET;
+            let stop = || done() || Instant::now() >= deadline;
+            for hint in &skill.source_hints {
+                if stop() {
+                    break;
+                }
+                let repo = (hint.origin.repo.clone(), hint.origin.branch.clone());
+                if let Ok(index) = self.observe(
+                    Stage::InstallRecord,
+                    &format!("{}#{}", repo.0, repo.1),
+                    || self.load_tree(&repo, &stop),
+                ) && let Some(origin) = index
+                    .recorded_origin(skill, hint)
+                    .or_else(|| self.recorded_history(skill, hint, &index, &stop))
+                {
+                    return Ok(Some(origin));
+                }
+            }
+        }
         if previous.is_none()
-            && let Some(origin) = self.confirmed_collection_origin(&skill.manifest_oid)
+            && let Some(origin) = self.confirmed_collection_origin(skill)
         {
             return Ok(Some(origin));
         }
@@ -2053,14 +2623,14 @@ impl Search {
                     break;
                 }
                 if self
-                    .cached_origin(&skill.manifest_oid, None)
+                    .cached_origin(skill, None)
                     .is_some_and(|best| self.outranks(&best.repo, &candidate.repo.0))
                 {
                     continue;
                 }
                 let _ = self.verify(&candidate.repo, skill, false, &stop);
             }
-            if let Some(origin) = self.cached_origin(&skill.manifest_oid, None) {
+            if let Some(origin) = self.cached_origin(skill, None) {
                 return Ok(Some(origin));
             }
         }
@@ -2158,7 +2728,7 @@ impl Search {
             }
             error
         });
-        match self.cached_origin(&skill.manifest_oid, None) {
+        match self.cached_origin(skill, None) {
             Some(origin) => Ok(Some(origin)),
             None => error.map_or(Ok(None), Err),
         }
@@ -2173,6 +2743,115 @@ pub(crate) mod tests {
 
     fn discovered(search: &Search, skill: &Skill) -> Result<Option<Origin>> {
         search.discover(skill, &[], None, || false)
+    }
+
+    #[test]
+    fn gh_install_metadata_is_verified_before_searching_other_repositories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sha = "0123456789012345678901234567890123456789";
+        let text = format!(
+            "---\nname: renamed\nmetadata:\n  github-repo: https://github.com/example/upstream\n  github-path: skills/original\n  github-ref: refs/heads/stable\n  github-tree-sha: {sha}\n---\nEdited by the installer\n"
+        );
+        fs::write(dir.path().join("SKILL.md"), text)?;
+        let skill = Skill::read(dir.path())?;
+        let search = Search::new(Forge {
+            get: |url, _| {
+                assert_eq!(url.path(), "/repos/example/upstream/git/trees/stable");
+                Ok(json!({"tree":[
+                    {"path":"skills/original","type":"tree","mode":"040000","sha":"0123456789012345678901234567890123456789"},
+                    {"path":"skills/original/SKILL.md","type":"blob","mode":"100644","sha":"ce013625030ba8dba906f756967f9e9ca394464a"}
+                ]}))
+            },
+        });
+        let found = discovered(&search, &skill)?.unwrap();
+        assert_eq!(found, skill.source_hints[0].origin);
+        let mut wrong = skill;
+        wrong.source_hints[0].tree_sha = Some("a".repeat(40));
+        assert!(search.cached_origin(&wrong, None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn gh_tree_from_an_earlier_commit_keeps_tracking_the_installed_branch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = "0123456789012345678901234567890123456789";
+        fs::write(
+            dir.path().join("SKILL.md"),
+            format!(
+                "---\nmetadata:\n  github-repo: org/repo\n  github-path: pack/example\n  github-ref: main\n  github-tree-sha: {old}\n---\ninstalled\n"
+            ),
+        )?;
+        let skill = Skill::read(dir.path())?;
+        let search = Search::new(Forge {
+            get: |url, _| {
+                if url.path() == "/repos/org/repo/commits" {
+                    assert!(
+                        url.query_pairs()
+                            .any(|(k, v)| k == "path" && v == "pack/example")
+                    );
+                    return Ok(json!([{"sha":"a".repeat(40)},{"sha":"b".repeat(40)}]));
+                }
+                let sha = match url.path().strip_prefix("/repos/org/repo/git/trees/") {
+                    Some("main") => "c".repeat(40),
+                    Some(rev) if rev == "b".repeat(40) => {
+                        "0123456789012345678901234567890123456789".into()
+                    }
+                    _ => panic!("unexpected request {url}"),
+                };
+                Ok(json!({"tree":[
+                    {"path":"pack/example","type":"tree","mode":"040000","sha":sha},
+                    {"path":"pack/example/SKILL.md","type":"blob","mode":"100644","sha":"d".repeat(40)}
+                ]}))
+            },
+        });
+        let found = discovered(&search, &skill)?.unwrap();
+        assert_eq!(found, skill.source_hints[0].origin);
+        assert_eq!(search.cached_origin(&skill, None), Some(found));
+        Ok(())
+    }
+
+    #[test]
+    fn crlf_fingerprints_match_a_unique_lf_path_and_reject_ambiguous_copies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("SKILL.md"), b"hello\r\n")?;
+        let skill = Skill::read(dir.path())?;
+        assert_eq!(
+            skill.lf_oid.as_deref(),
+            Some("ce013625030ba8dba906f756967f9e9ca394464a")
+        );
+        let mut manifests = Manifests {
+            repo: "https://github.com/example/repo".into(),
+            branch: "main".into(),
+            tips: HashMap::from([(skill.lf_oid.clone().unwrap(), vec!["lf/SKILL.md".into()])]),
+            past: HashMap::new(),
+            skill_trees: HashMap::new(),
+            historical: false,
+            loading_history: Mutex::default(),
+        };
+        assert_eq!(manifests.origin(&skill).unwrap().path, "lf");
+        assert!(!manifests.needs_history(&skill));
+        manifests
+            .tips
+            .insert(skill.manifest_oid.clone(), vec!["other/SKILL.md".into()]);
+        assert!(manifests.origin(&skill).is_none());
+        let mut hint = crate::inventory::SourceHint {
+            origin: Origin {
+                repo: manifests.repo.clone(),
+                branch: String::new(),
+                path: "lf".into(),
+            },
+            path_known: true,
+            tree_sha: None,
+            commit: None,
+        };
+        assert_eq!(manifests.recorded_origin(&skill, &hint).unwrap().path, "lf");
+        hint.origin.path.clear();
+        assert!(manifests.recorded_origin(&skill, &hint).is_none());
+        hint.path_known = false;
+        assert!(manifests.recorded_origin(&skill, &hint).is_none());
+        fs::write(dir.path().join("SKILL.md"), b"hello\n")?;
+        assert_eq!(Skill::read(dir.path())?.fingerprints().count(), 1);
+        Ok(())
     }
 
     #[test]
@@ -2434,8 +3113,7 @@ pub(crate) mod tests {
             search.code_search = false;
             let origin = search
                 .discover(&skill, &[], None, || {
-                    WAITING.load(Ordering::Relaxed)
-                        && search.cached_origin(&skill.manifest_oid, None).is_some()
+                    WAITING.load(Ordering::Relaxed) && search.cached_origin(&skill, None).is_some()
                 })?
                 .unwrap();
             let name = if directory_wins {
@@ -2718,13 +3396,7 @@ pub(crate) mod tests {
         let candidate = ("https://github.com/example/pack".into(), "main".into());
         search.verify(&candidate, &skill, false, &|| false)?;
         search.verify(&candidate, &skill, true, &|| false)?;
-        assert_eq!(
-            search
-                .cached_origin(&skill.manifest_oid, None)
-                .unwrap()
-                .path,
-            ""
-        );
+        assert_eq!(search.cached_origin(&skill, None).unwrap().path, "");
         Ok(())
     }
 
@@ -2775,7 +3447,7 @@ pub(crate) mod tests {
             &mut error,
         );
         assert!(error.unwrap().to_string().contains("verification budget"));
-        assert!(search.cached_origin(&skill.manifest_oid, None).is_none());
+        assert!(search.cached_origin(&skill, None).is_none());
         Ok(())
     }
 
@@ -2901,6 +3573,7 @@ pub(crate) mod tests {
             sha: sha.into(),
         };
         let mut cat = Catalog {
+            root_sha: None,
             repo: "https://github.com/sample/collection".into(),
             branch: "main".into(),
             git: None,
@@ -2991,14 +3664,8 @@ pub(crate) mod tests {
         assert_eq!(TREES.load(Ordering::Relaxed), 1);
         assert_eq!(TIPS.load(Ordering::Relaxed), 1);
         assert_eq!(HISTORIES.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            search
-                .cached_origin(&current.manifest_oid, None)
-                .unwrap()
-                .path,
-            ""
-        );
-        assert!(search.cached_origin(&older.manifest_oid, None).is_none());
+        assert_eq!(search.cached_origin(&current, None).unwrap().path, "");
+        assert!(search.cached_origin(&older, None).is_none());
         thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| search.verify(&default_branch, &older, true, &|| false));
             search.verify(&candidate, &older, true, &|| false)?;
@@ -3006,10 +3673,7 @@ pub(crate) mod tests {
         })?;
         assert_eq!(HISTORIES.load(Ordering::Relaxed), 1);
         assert_eq!(
-            search
-                .cached_origin(&older.manifest_oid, None)
-                .unwrap()
-                .path,
+            search.cached_origin(&older, None).unwrap().path,
             "skills/folder"
         );
         Ok(())

@@ -2,12 +2,15 @@ mod app;
 mod files;
 mod gitskills;
 mod inventory;
+mod lookup;
 mod origin;
 mod platform;
 mod proxy;
 mod remote;
 mod store;
 mod terminal;
+#[cfg(windows)]
+mod windows_git;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -28,7 +31,7 @@ fn run() -> Result<()> {
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!(
-                "Squirrel · {TAGLINE}\n\nUsage\n  squ            Open the interactive menu\n  squ --version  Show the version\n\nUse ↑↓ or 1–5 to select, then press Enter. In List, press / to search.\nPress C then O and enter a URL to change a skill's origin, or type local\nto stop tracking it. In skill details, press L to mark an unknown skill\nas local or clear its local mark.\nIn Update, Consolidate, and Remove, use Space to mark skills.\nPress A in Update to update all directories."
+                "Squirrel · {TAGLINE}\n\nUsage\n  squ            Open the interactive menu\n  squ --version  Show the version\n\nUse ↑↓ or 1–5 to select, then press Enter. In List, press / to search.\nOn Home or List, press F to review origin issues and R to retry unresolved skills.\nPress C then O and enter a URL to change a skill's origin, or type local\nto stop tracking it. In skill details, press L to mark an unknown skill\nas local or clear its local mark.\nIn Update, Consolidate, and Remove, use Space to mark skills.\nPress A in Update to update all directories."
             );
             return Ok(());
         }

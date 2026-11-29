@@ -1,5 +1,6 @@
 use crate::{
     inventory::{CLAUDE, Group, SHARED, Skill, SystemSkill},
+    lookup::{LookupFailure, LookupStatus},
     origin::Origin,
     remote::{Choice, Forge, Manifests, Search},
     store::{Record, SearchAttempt, Source, Store},
@@ -81,6 +82,7 @@ fn remote_read_bar(elapsed: Duration, counts: Option<(usize, usize)>) -> String 
 #[derive(Clone)]
 enum Screen {
     Home,
+    OriginIssues,
     Groups(Mode),
     Skills(Mode, Option<PathBuf>),
     Install,
@@ -148,6 +150,7 @@ pub struct Page {
     pub footer: &'static str,
     pub note: String,
     pub origins: Option<OriginProgress>,
+    pub issue_summary: Option<String>,
     pub index: usize,
 }
 
@@ -156,7 +159,7 @@ type Download = (TempDir, Record);
 enum Message {
     SearchStarted,
     SearchWorkerIdle,
-    Found(Arc<Lookup>, Outcome<Option<Origin>>),
+    Found(Arc<Lookup>, Result<Option<Origin>, LookupFailure>),
     CollectionHistory((String, String), Option<Arc<Manifests>>),
     Checked(u64, PathBuf, Origin, Outcome<Option<String>>),
     ReadProgress(u64, Option<(usize, usize)>),
@@ -191,7 +194,8 @@ pub struct App {
     pub quit: bool,
 }
 
-const ORIGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const ORIGIN_TIMEOUT: Duration = Duration::from_secs(60);
+const COLLECTION_HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_WORKERS: usize = 2;
 
 pub struct OriginProgress {
@@ -252,6 +256,7 @@ struct Lookup {
     collections: Arc<Vec<(String, String)>>,
     previous: Option<Origin>,
     deadline: OnceLock<Instant>,
+    status: Arc<LookupStatus>,
     finished: AtomicBool,
 }
 
@@ -282,13 +287,14 @@ impl Lookup {
         if self.finished.swap(true, Ordering::Relaxed) {
             return;
         }
-        let result = if self.timed_out() && !matches!(answer, Ok(Some(_))) {
-            Err(format!(
-                "Search timed out after {} seconds of active lookup",
-                ORIGIN_TIMEOUT.as_secs()
-            ))
-        } else {
-            answer.map_err(|e| format!("{e:#}"))
+        let result = match answer {
+            Ok(Some(origin)) => Ok(Some(origin)),
+            other => {
+                let limit = self.timed_out().then_some(ORIGIN_TIMEOUT.as_secs());
+                self.status
+                    .failure(other.err(), limit)
+                    .map_or(Ok(None), Err)
+            }
         };
         let _ = out.send(Message::Found(self.clone(), result));
     }
@@ -317,7 +323,7 @@ fn origin_workers(
                 if !job.done() {
                     job.deadline.get_or_init(|| Instant::now() + ORIGIN_TIMEOUT);
                     let _ = out.send(Message::SearchStarted);
-                    let answer = search.discover(
+                    let answer = search.tracking(job.status.clone()).discover(
                         &job.skill,
                         &job.collections,
                         job.previous.as_ref(),
@@ -338,7 +344,7 @@ fn origin_workers(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let deadline = Instant::now() + ORIGIN_TIMEOUT;
+            let deadline = Instant::now() + COLLECTION_HISTORY_TIMEOUT;
             let done = || stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
             let full = index.with_history(&collection, &done).ok();
             let _ = out.send(Message::CollectionHistory(
@@ -445,7 +451,7 @@ impl App {
                 job.accepts(self.store.state.source(s))
                     && s.entry == job.skill.entry
                     && s.real == *path
-                    && s.manifest_oid == job.skill.manifest_oid
+                    && s.search_key() == job.skill.search_key()
             });
             if !keep {
                 job.cancel();
@@ -480,6 +486,7 @@ impl App {
                 collections: collections.clone(),
                 previous,
                 deadline: OnceLock::new(),
+                status: Arc::default(),
                 finished: AtomicBool::new(false),
             });
             let queue = self.search.as_mut().unwrap();
@@ -609,6 +616,65 @@ impl App {
         }
     }
 
+    fn list_origin(&self, skill: &Skill) -> String {
+        if matches!(self.store.state.source(skill), Source::Unknown) {
+            if let Some(job) = self.pending.get(&skill.real) {
+                return if job.deadline.get().is_none() {
+                    "Queued".into()
+                } else if let Some(stage) = job.status.stage() {
+                    format!("Checking · {}", stage.label())
+                } else {
+                    "Searching…".into()
+                };
+            }
+            if let Some(attempt) = self.store.attempt(skill) {
+                return attempt.summary();
+            }
+        }
+        self.origin_label(skill)
+    }
+
+    fn origin_issues(&self) -> impl Iterator<Item = (&Group, &Skill, &SearchAttempt)> {
+        let mut seen = HashSet::new();
+        self.groups
+            .iter()
+            .flat_map(|g| g.skills.iter().map(move |s| (g, s)))
+            .filter_map(move |(g, s)| {
+                if self.pending.contains_key(&s.real)
+                    || !matches!(self.store.state.source(s), Source::Unknown)
+                    || !seen.insert(&s.real)
+                {
+                    return None;
+                }
+                self.store.attempt(s).map(|attempt| (g, s, attempt))
+            })
+    }
+
+    fn issue_summary(&self) -> Option<String> {
+        let mut counts = BTreeMap::new();
+        for (_, _, attempt) in self.origin_issues() {
+            *counts.entry(attempt.issue()).or_insert(0usize) += 1;
+        }
+        if counts.is_empty() {
+            return None;
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by_key(|(issue, count)| {
+            (
+                *issue == crate::lookup::Issue::NoMatch,
+                std::cmp::Reverse(*count),
+                *issue,
+            )
+        });
+        let mut parts = vec!["F Issues".to_owned()];
+        parts.extend(
+            counts
+                .into_iter()
+                .map(|(issue, n)| format!("{} {n}", issue.label())),
+        );
+        Some(parts.join(" · "))
+    }
+
     fn groups_for(&self, mode: Mode) -> impl Iterator<Item = &Group> {
         self.groups
             .iter()
@@ -709,11 +775,11 @@ impl App {
                     .as_ref()
                     .unwrap()
                     .index
-                    .cached_origin(&job.skill.manifest_oid, None);
+                    .cached_origin(&job.skill, None);
                 job.report(Ok(best), &self.tx);
             }
         }
-        let mut changed = false;
+        let mut changed = self.pending.values().any(|job| job.status.take_changed());
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             if let Err(e) = self.receive(msg) {
@@ -741,15 +807,14 @@ impl App {
             .store
             .bind_cached_origins(&self.groups, |skill, previous| {
                 if previous.is_none()
-                    && let Some(origin) =
-                        queue.index.confirmed_collection_origin(&skill.manifest_oid)
+                    && let Some(origin) = queue.index.confirmed_collection_origin(skill)
                 {
                     return Some(origin);
                 }
                 if self.pending.contains_key(&skill.real) {
                     return None;
                 }
-                queue.index.cached_origin(&skill.manifest_oid, previous)
+                queue.index.cached_origin(skill, previous)
             })?;
         let changed = !bound.is_empty();
         for path in bound {
@@ -774,14 +839,12 @@ impl App {
         };
         let index = &self.search.as_ref().unwrap().index;
         let needs_history = self.groups.iter().flat_map(|group| &group.skills).any(|s| {
-            collection.needs_history(&s.manifest_oid)
+            collection.needs_history(s)
                 && (matches!(self.store.state.source(s), Source::Unknown)
                     || self.store.state.records.get(&s.real).is_some_and(|record| {
                         record.automatic
                             && index.outranks(&origin.repo, &record.origin.repo)
-                            && index
-                                .cached_origin(&s.manifest_oid, Some(&record.origin))
-                                .is_some()
+                            && index.cached_origin(s, Some(&record.origin)).is_some()
                     }))
         });
         if needs_history {
@@ -829,7 +892,11 @@ impl App {
                     .iter()
                     .flat_map(|g| &g.skills)
                     .find(|v| v.real == s.real && v.entry == s.entry)
-                    .and_then(|v| Skill::read(&v.entry).ok())
+                    .and_then(|v| {
+                        let mut current = Skill::read(&v.entry).ok()?;
+                        current.source_hints.clone_from(&v.source_hints);
+                        Some(current)
+                    })
                 else {
                     return self.refresh();
                 };
@@ -838,20 +905,22 @@ impl App {
                 }
                 let index = &self.search.as_ref().unwrap().index;
                 let found = if let Some(old) = &job.previous {
-                    let best = index.cached_origin(&s.manifest_oid, Some(old));
+                    let best = index.cached_origin(s, Some(old));
                     if let Some(origin) = &best
                         && !old.tracks(origin)
                     {
                         self.store.save_origin(&current, origin.clone(), true)?;
                         self.note = format!("Updated the origin for {}", s.name);
+                    } else if let Err(failure) = &result {
+                        self.note = format!("Recheck for {} · {}", s.name, failure.detail());
                     } else {
                         self.note = format!("Kept the existing origin for {}", s.name);
                     }
                     best
                 } else {
                     let best = index
-                        .confirmed_collection_origin(&s.manifest_oid)
-                        .or_else(|| index.cached_origin(&s.manifest_oid, None));
+                        .confirmed_collection_origin(s)
+                        .or_else(|| index.cached_origin(s, None));
                     let result = best.map_or(result, |origin| Ok(Some(origin)));
                     let found = result.as_ref().ok().cloned().flatten();
                     self.store.finish_lookup(&current, result)?;
@@ -1015,7 +1084,7 @@ impl App {
                             }
                             Mode::Remove => self.short(&s.entry),
                             Mode::List | Mode::Update => {
-                                let origin = self.origin_label(s);
+                                let origin = self.list_origin(s);
                                 if *mode == Mode::Update && root.is_none() {
                                     format!("{} · {origin}", self.short(&s.entry))
                                 } else {
@@ -1098,14 +1167,24 @@ impl App {
                         SearchAttempt::Miss(_) => {
                             "No match among the checked GitHub repositories".into()
                         }
-                        SearchAttempt::Incomplete { reason, .. } => {
-                            format!("Origin lookup incomplete · {reason}")
+                        SearchAttempt::Incomplete { failure, .. } => {
+                            format!("Origin lookup incomplete · {}", failure.detail())
                         }
                     };
                     rows.push(Row::new(message, "", Action::None));
                 }
                 rows
             }
+            Screen::OriginIssues => self
+                .origin_issues()
+                .map(|(g, s, attempt)| {
+                    Row::new(
+                        format!("{} · {} · {}", s.name, g.name, attempt.summary()),
+                        "",
+                        Action::Skill(s.clone()),
+                    )
+                })
+                .collect(),
             Screen::Report(_, lines) => lines
                 .iter()
                 .map(|l| Row::new(l, "", Action::None))
@@ -1119,6 +1198,10 @@ impl App {
         let mut subtitle = String::new();
         let mut footer = "↑↓ Select  |  Enter Open  |  Esc Back";
         let title = match &frame.screen {
+            Screen::OriginIssues => {
+                footer = "↑↓ Scroll  |  Enter Details  |  R Retry  |  Esc Back";
+                "Origin issues".into()
+            }
             Screen::Home => {
                 footer = "↑↓ / 1–5 Select  |  Enter Open  |  Q Quit";
                 subtitle = crate::TAGLINE.into();
@@ -1279,6 +1362,15 @@ impl App {
         }
         let queue = self.search.as_ref().unwrap();
         let checking_history = queue.histories.values().any(|active| *active);
+        let origin_overview = matches!(
+            frame.screen,
+            Screen::Home | Screen::Groups(Mode::List) | Screen::Skills(Mode::List, _)
+        );
+        let issue_summary = if origin_overview {
+            self.issue_summary()
+        } else {
+            None
+        };
         let mut showing_lookup = false;
         let note = if self.co {
             "Press O to change the origin".into()
@@ -1286,11 +1378,27 @@ impl App {
             self.note.clone()
         } else if !check_note.is_empty() {
             check_note
+        } else if matches!(frame.screen, Screen::OriginIssues)
+            && let Some(Row {
+                action: Action::Skill(s),
+                ..
+            }) = rows.get(index)
+            && let Some(attempt) = self.store.attempt(s)
+        {
+            match attempt {
+                SearchAttempt::Miss(_) => {
+                    "No matching manifest at the checked repository paths".into()
+                }
+                SearchAttempt::Incomplete { failure, .. } => failure.reason.clone(),
+            }
         } else if let Screen::Details(s) = &frame.screen {
             if let Some(job) = self.pending.get(&s.real) {
                 showing_lookup = true;
                 if job.deadline.get().is_some() {
-                    "Searching GitHub for this skill’s origin…".into()
+                    job.status.stage().map_or_else(
+                        || "Searching GitHub for this skill’s origin…".into(),
+                        |stage| format!("Checking · {}", stage.label()),
+                    )
                 } else {
                     "Queued for GitHub origin search…".into()
                 }
@@ -1326,34 +1434,32 @@ impl App {
             showing_lookup = true;
             "Checking collection history…".into()
         } else {
-            let untracked = self
-                .groups
-                .iter()
-                .flat_map(|g| &g.skills)
-                .filter(|s| {
-                    matches!(self.store.state.source(s), Source::Unknown)
-                        && self.store.attempt(s).is_some()
-                })
-                .map(|s| &s.real)
-                .collect::<HashSet<_>>()
-                .len();
-            if untracked == 0 {
-                String::new()
-            } else {
-                format!(
-                    "{} without a tracked origin · R Retry",
-                    count(untracked, "skill")
-                )
+            let mut note = String::new();
+            if origin_overview && !queue.outcomes.is_empty() {
+                let result = queue.progress(0);
+                note = format!(
+                    "{}/{} origins confirmed this run",
+                    result.found, result.checked
+                );
             }
+            if issue_summary.is_some() {
+                if !note.is_empty() {
+                    note.push_str(" · ");
+                }
+                note.push_str("R Retry");
+            } else if !origin_overview && !matches!(frame.screen, Screen::OriginIssues) {
+                let untracked = self.origin_issues().count();
+                if untracked > 0 {
+                    note = format!(
+                        "{} without a tracked origin · R Retry",
+                        count(untracked, "skill")
+                    );
+                }
+            }
+            note
         };
-        let show_counts = showing_lookup
-            || matches!(
-                frame.screen,
-                Screen::Home
-                    | Screen::Groups(Mode::List)
-                    | Screen::Skills(Mode::List, _)
-                    | Screen::Details(_)
-            );
+        let show_counts =
+            showing_lookup || origin_overview || matches!(frame.screen, Screen::Details(_));
         let origins = (show_counts && (!self.pending.is_empty() || checking_history))
             .then(|| queue.progress(self.pending.len()));
         Page {
@@ -1367,6 +1473,7 @@ impl App {
                     Screen::Skills(Mode::Consolidate, _) => Some("No skills to consolidate"),
                     Screen::Skills(Mode::Remove, _) => Some("No installations to remove"),
                     Screen::Skills(Mode::List, _) => Some("No skills to display"),
+                    Screen::OriginIssues => Some("No completed lookups with issues"),
                     _ => None,
                 }
             } else {
@@ -1382,7 +1489,7 @@ impl App {
             ),
             wrap: matches!(
                 frame.screen,
-                Screen::Details(_) | Screen::Delete(_) | Screen::Report(..)
+                Screen::Details(_) | Screen::Delete(_) | Screen::Report(..) | Screen::OriginIssues
             ),
             title,
             subtitle,
@@ -1391,6 +1498,7 @@ impl App {
             index,
             note,
             origins,
+            issue_summary,
         }
     }
 
@@ -1562,6 +1670,14 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::Down => self.move_selection(key.code == KeyCode::Down),
             KeyCode::Char('q' | 'Q') if matches!(screen, Screen::Home) => self.quit = true,
+            KeyCode::Char('f' | 'F')
+                if matches!(
+                    screen,
+                    Screen::Home | Screen::Groups(Mode::List) | Screen::Skills(Mode::List, _)
+                ) && self.origin_issues().next().is_some() =>
+            {
+                self.push(Screen::OriginIssues)
+            }
             KeyCode::Char('q' | 'Q')
                 if matches!(screen, Screen::Delete(_))
                     || matches!(screen, Screen::Skills(m, _) | Screen::Groups(m) if m != Mode::List) =>
@@ -2544,6 +2660,71 @@ mod tests {
     }
 
     #[test]
+    fn lookup_issues_show_causes_on_home_and_in_the_list_after_reopening() -> Result<()> {
+        let tmp = tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        for name in ["tls-skill", "limited-skill", "missing-skill"] {
+            local_skill(&home, &format!(".agents/skills/{name}"))?;
+        }
+        let forge = Forge {
+            get: |url, _| {
+                let q = url.query_pairs().find(|(k, _)| k == "q").unwrap().1;
+                if q.contains("tls-skill") {
+                    anyhow::bail!("api.github.com · curl: (60) schannel: certificate check failed");
+                }
+                if q.contains("limited-skill") {
+                    anyhow::bail!("GitHub API rate limit (HTTP 403), retry in 42s");
+                }
+                Ok(serde_json::json!({"items":[]}))
+            },
+        };
+        let mut app = App::open(&home, forge)?;
+        until(&mut app, |app| app.pending.is_empty());
+        drop(app);
+        let mut app = App::open(&home, forge)?;
+        assert!(app.pending.is_empty());
+        let page = app.page();
+        let summary = page.issue_summary.unwrap();
+        for label in ["F Issues", "Rate limit 1", "TLS error 1", "No match 1"] {
+            assert!(summary.contains(label), "{summary}");
+        }
+        char_key(&mut app, 'f')?;
+        let page = app.page();
+        assert_eq!(page.title, "Origin issues");
+        assert!(
+            page.rows
+                .iter()
+                .any(|r| r.left.contains("tls-skill")
+                    && r.left.contains("TLS error · GitHub search"))
+        );
+        assert!(
+            page.rows.iter().any(|r| r.left.contains("limited-skill")
+                && r.left.contains("Rate limit · GitHub search"))
+        );
+        assert!(
+            page.rows
+                .iter()
+                .any(|r| r.left.contains("missing-skill") && r.left.contains("No verified match"))
+        );
+        let selected = page
+            .rows
+            .iter()
+            .position(|r| r.left.contains("limited-skill"))
+            .unwrap();
+        app.frame_mut().index = selected;
+        assert!(app.page().note.contains("42s"));
+        key(&mut app, KeyCode::Esc)?;
+        choose_row(&mut app, '1')?;
+        choose_row(&mut app, '1')?;
+        let rows = app.page().rows;
+        assert!(
+            rows.iter()
+                .any(|r| r.left == "tls-skill" && r.right == "TLS error · GitHub search")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn expired_lookup_stays_idle_on_reopen_and_can_be_retried() -> Result<()> {
         let tmp = tempdir()?;
         let home = tmp.path().canonicalize()?;
@@ -2555,6 +2736,7 @@ mod tests {
             collections: Arc::default(),
             previous: None,
             deadline: OnceLock::from(Instant::now()),
+            status: Arc::default(),
             finished: AtomicBool::new(false),
         });
         app.pending
@@ -2564,7 +2746,7 @@ mod tests {
         app.drain();
         assert!(app.pending.is_empty());
         assert!(
-            matches!(app.store.attempt(&skill), Some(SearchAttempt::Incomplete { reason, .. }) if reason.contains("timed out"))
+            matches!(app.store.attempt(&skill), Some(SearchAttempt::Incomplete { failure, .. }) if failure.reason.contains("timed out"))
         );
         let late = Origin {
             repo: "https://github.com/example/old".into(),

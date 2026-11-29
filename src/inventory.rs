@@ -29,10 +29,84 @@ pub struct Skill {
     pub name: String,
     pub id: String,
     pub manifest_oid: String,
+    pub lf_oid: Option<String>,
+    pub source_hints: Vec<SourceHint>,
     pub github_repos: Vec<String>,
     pub system: Option<SystemSkill>,
     pub entry: PathBuf,
     pub real: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceHint {
+    pub origin: crate::origin::Origin,
+    pub path_known: bool,
+    pub tree_sha: Option<String>,
+    pub commit: Option<String>,
+}
+
+pub fn git_oid(value: &str) -> Option<String> {
+    (value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+pub fn source_ref(value: &str) -> Option<&str> {
+    let name = value
+        .strip_prefix("refs/heads/")
+        .or_else(|| value.strip_prefix("refs/tags/"))
+        .unwrap_or(value);
+    (!name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains([':', '\\', '?', '#'])
+        && crate::origin::relative(name))
+    .then_some(name)
+}
+
+fn github_metadata(text: &str) -> Option<SourceHint> {
+    #[derive(Deserialize)]
+    struct Header {
+        metadata: serde_yaml_ng::Value,
+    }
+    let metadata = frontmatter::<Header>(text)?.metadata;
+    let field = |key: &str| metadata.get(key)?.as_str();
+    let repo = field("github-repo")?;
+    let url = if repo.starts_with("https://") {
+        repo.to_owned()
+    } else if repo.contains('/') {
+        format!("https://github.com/{repo}")
+    } else {
+        format!("https://github.com/{}/{repo}", field("github-owner")?)
+    };
+    let (repo, tail) = crate::origin::parse_link(&url).ok()?;
+    if !repo.starts_with("https://github.com/") || !tail.is_empty() {
+        return None;
+    }
+    let raw = field("github-path")?;
+    let path = raw
+        .strip_suffix("/SKILL.md")
+        .unwrap_or(if raw == "SKILL.md" { "" } else { raw });
+    let branch = source_ref(field("github-ref")?)?;
+    let sha = git_oid(field("github-tree-sha")?)?;
+    if !crate::origin::relative(path) {
+        return None;
+    }
+    Some(SourceHint {
+        origin: crate::origin::Origin {
+            repo,
+            path: path.to_owned(),
+            branch: branch.to_owned(),
+        },
+        path_known: true,
+        tree_sha: Some(sha),
+        commit: field("github-pinned").and_then(git_oid),
+    })
+}
+
+fn blob_oid(bytes: &[u8]) -> String {
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {}\0", bytes.len()));
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())
 }
 
 fn frontmatter<T: DeserializeOwned>(text: &str) -> Option<T> {
@@ -104,12 +178,13 @@ impl Skill {
             .to_owned();
         let text = fs::read_to_string(&manifest)
             .with_context(|| format!("Could not read {}", manifest.display()))?;
-        let mut blob = Sha1::new();
-        blob.update(format!("blob {}\0", text.len()));
-        blob.update(text.as_bytes());
         Ok(Self {
             name: declared_name(&text).unwrap_or_else(|| id.clone()),
-            manifest_oid: format!("{:x}", blob.finalize()),
+            manifest_oid: blob_oid(text.as_bytes()),
+            lf_oid: text
+                .contains("\r\n")
+                .then(|| blob_oid(text.replace("\r\n", "\n").as_bytes())),
+            source_hints: github_metadata(&text).into_iter().collect(),
             github_repos: github_repos(&text),
             system: None,
             id,
@@ -118,16 +193,33 @@ impl Skill {
         })
     }
 
+    pub fn fingerprints(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.manifest_oid.as_str()).chain(self.lf_oid.as_deref())
+    }
+
     pub fn search_key(&self) -> String {
         let policy = if crate::gitskills::GitSkills::enabled() {
-            "github-v6"
+            "github-v8"
         } else {
-            "github-v5"
+            "github-v7"
         };
-        format!(
+        let mut key = format!(
             "{policy}\0{}\0{}\0{}",
             self.manifest_oid, self.name, self.id
-        )
+        );
+        for hint in &self.source_hints {
+            for part in [
+                hint.origin.repo.as_str(),
+                &hint.origin.branch,
+                &hint.origin.path,
+                if hint.path_known { "path" } else { "repo" },
+                hint.commit.as_deref().unwrap_or(""),
+            ] {
+                key.push('\0');
+                key.push_str(part);
+            }
+        }
+        key
     }
 }
 

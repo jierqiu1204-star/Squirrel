@@ -134,9 +134,14 @@ fn draw(out: &mut impl Write, page: Page, (cols, rows): (u16, u16), colors: bool
     };
     let keys = shortcut_lines(page.footer, w);
     let has_note = usize::from(!page.note.is_empty());
-    let origins = page.origins.filter(|_| w >= 10 && h >= keys.len() + 5);
+    let issues = page.issue_summary.filter(|_| h >= keys.len() + 4);
+    let issue_rows = usize::from(issues.is_some());
+    let origins = page
+        .origins
+        .filter(|_| w >= 10 && h >= keys.len() + issue_rows + 5);
     let count_rows = usize::from(origins.is_some());
-    let content_end = h.saturating_sub(keys.len() + has_note + count_rows + usize::from(h >= 10));
+    let content_end =
+        h.saturating_sub(keys.len() + has_note + count_rows + issue_rows + usize::from(h >= 10));
     let mut y = usize::from(content_end >= 12);
     let side = MARK.iter().map(|s| s.len()).max().unwrap_or(0) + 2;
     if page.home
@@ -234,7 +239,12 @@ fn draw(out: &mut impl Write, page: Page, (cols, rows): (u16, u16), colors: bool
     } else {
         content_end
     };
-    let keys_y = controls_y + if page.home { 0 } else { count_rows + has_note };
+    let keys_y = controls_y
+        + if page.home {
+            0
+        } else {
+            count_rows + issue_rows + has_note
+        };
     for (i, keys) in keys.iter().enumerate() {
         put(0, keys_y + i, keys, Color::DarkGrey)?;
     }
@@ -249,8 +259,16 @@ fn draw(out: &mut impl Write, page: Page, (cols, rows): (u16, u16), colors: bool
             .unwrap_or(&checked);
         put(0, status_y, text, Color::Grey)?;
     }
+    if let Some(summary) = issues {
+        put(0, status_y + count_rows, &summary, Color::Yellow)?;
+    }
     if has_note != 0 {
-        put(0, status_y + count_rows, &page.note, Color::Yellow)?;
+        put(
+            0,
+            status_y + count_rows + issue_rows,
+            &page.note,
+            Color::Yellow,
+        )?;
     }
     frame.flush()?;
     Ok(())
@@ -310,6 +328,28 @@ mod tests {
             draw(&mut bytes, page, (cols, 30), false)?;
             let screen = String::from_utf8(bytes)?;
             assert!(screen.contains(&format!(";2H{expected}\x1b[")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_summary_stays_visible_with_active_lookups_in_a_compact_terminal() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let app = App::open(home.path(), Forge::default())?;
+        for size in [(80, 24), (36, 12)] {
+            let mut page = app.page();
+            page.issue_summary = Some("F Issues · TLS error 2".into());
+            page.origins = Some(OriginProgress {
+                checked: 2,
+                total: 3,
+                found: 0,
+            });
+            page.note = "Searching GitHub for 1 origin…".into();
+            let mut bytes = Vec::new();
+            draw(&mut bytes, page, size, false)?;
+            let screen = String::from_utf8(bytes)?;
+            assert!(screen.contains("F Issues · TLS error 2"));
+            assert!(screen.contains("2/3 checked | 0 found"));
         }
         Ok(())
     }

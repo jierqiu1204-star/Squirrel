@@ -71,7 +71,7 @@ Squirrel prüft zuerst die Installationsdaten und die lokalen Git-Metadaten. Bei
 <details>
 <summary>Suchgrenzen und lokale Daten</summary>
 
-Bei anonymer Suche laufen bis zu zwei Suchvorgänge gleichzeitig, mit einem GitHub-Token bis zu drei. Jeder hat 30 Sekunden für bis zu drei lokale Hinweise und fünf verschiedene Kandidaten aus dem Index. Sind nach 15 Sekunden Kandidaten vorhanden, bleibt die restliche Zeit für die Überprüfung. Für den Verlauf einer Sammlung stehen weitere 30 Sekunden zur Verfügung. Erfolglose und unterbrochene Suchen bleiben über Neustarts hinweg gespeichert.
+Bei anonymer Suche laufen bis zu zwei Suchvorgänge gleichzeitig, mit einem GitHub-Token bis zu drei. Jeder hat 60 Sekunden für bis zu drei lokale Hinweise und fünf verschiedene Kandidaten aus dem Index. Sind nach 15 Sekunden Kandidaten vorhanden, bleibt die restliche Zeit für die Überprüfung. Für den Verlauf einer Sammlung stehen weitere 30 Sekunden zur Verfügung. Erfolglose und unterbrochene Suchen bleiben über Neustarts hinweg gespeichert.
 
 Zur Bestätigung müssen der Inhalt von `SKILL.md` und ein eindeutiger installierbarer Pfad zusammenpassen. Bekannte Sternzahlen haben Vorrang, bei Gleichstand entscheidet der vollständige Repositoryname in alphabetischer Reihenfolge. Eine später bestätigte Sammlung kann eine automatische Zuordnung ersetzen. Für explizite Gitee-Quellen lässt sich `GITEE_TOKEN` verwenden. Setze `SQUIRREL_HOME` auf ein bestehendes Verzeichnis, um mit einem separaten Bestand zu arbeiten.
 
