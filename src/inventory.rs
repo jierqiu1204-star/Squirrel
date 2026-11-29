@@ -119,8 +119,13 @@ impl Skill {
     }
 
     pub fn search_key(&self) -> String {
+        let policy = if crate::gitskills::GitSkills::enabled() {
+            "github-v6"
+        } else {
+            "github-v5"
+        };
         format!(
-            "github-v4\0{}\0{}\0{}",
+            "{policy}\0{}\0{}\0{}",
             self.manifest_oid, self.name, self.id
         )
     }

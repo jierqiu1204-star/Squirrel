@@ -1875,7 +1875,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(
             dir.join("origins.json"),
-            json!({"searched":{local.to_str().unwrap():{"key":"github-v3\0ce013625030ba8dba906f756967f9e9ca394464a\0example\0example","reason":"Search timed out after 30 seconds"}}}).to_string(),
+            json!({"searched":{local.to_str().unwrap():{"key":"github-v4\0ce013625030ba8dba906f756967f9e9ca394464a\0example\0example","reason":"Search timed out after 30 seconds"}}}).to_string(),
         )?;
         let mut app = App::open(&home, api)?;
         until(&mut app, |a| a.store.state.records.contains_key(&local));

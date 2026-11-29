@@ -1,8 +1,10 @@
 mod app;
 mod files;
+mod gitskills;
 mod inventory;
 mod origin;
 mod platform;
+mod proxy;
 mod remote;
 mod store;
 mod terminal;

@@ -1,8 +1,10 @@
 use crate::{
     files,
+    gitskills::GitSkills,
     inventory::{MAX_REPO_HINTS, Skill, declared_name},
     origin::{Origin, id_for, parse_link, relative, safe_component},
     platform,
+    proxy::{self, Route},
     store::Record,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -16,9 +18,9 @@ use std::{
     fs,
     io::{Read, Seek, Write},
     path::{Component, Path},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -28,6 +30,81 @@ use tempfile::TempDir;
 use url::Url;
 
 type Stop<'a> = Option<&'a dyn Fn() -> bool>;
+const JSON_OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
+const SLOW_TRANSFER_BYTES: &str = "65536";
+const SLOW_TRANSFER_SECONDS: &str = "3";
+
+#[derive(Debug)]
+struct TransportFailure(String);
+
+impl std::fmt::Display for TransportFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransportFailure {}
+
+#[derive(Debug)]
+struct ResponseTooLarge(u64);
+
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "API response exceeded {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for ResponseTooLarge {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteAttempt {
+    Only,
+    WithFallback,
+    Final,
+}
+
+fn routed<T>(
+    host: &str,
+    stop: Stop<'_>,
+    attempt: impl FnMut(&Route, RouteAttempt) -> Result<T>,
+) -> Result<T> {
+    let routes = proxy::routes_for(host);
+    try_routes(host, &routes, stop, attempt)
+}
+
+fn try_routes<T>(
+    host: &str,
+    routes: &[Route],
+    stop: Stop<'_>,
+    mut attempt: impl FnMut(&Route, RouteAttempt) -> Result<T>,
+) -> Result<T> {
+    let only_route = routes.len() == 1;
+    let mut routes = routes.iter().peekable();
+    loop {
+        let route = routes.next().context("No network route available")?;
+        ensure!(!stop.is_some_and(|stop| stop()), "Origin lookup stopped");
+        let kind = if routes.peek().is_some() {
+            RouteAttempt::WithFallback
+        } else if only_route {
+            RouteAttempt::Only
+        } else {
+            RouteAttempt::Final
+        };
+        match attempt(route, kind) {
+            Ok(value) => {
+                proxy::record_success(host, route);
+                return Ok(value);
+            }
+            Err(error) if error.is::<TransportFailure>() => {
+                proxy::record_failure(host, route);
+                if kind != RouteAttempt::WithFallback || stop.is_some_and(|stop| stop()) {
+                    return Err(error.context(format!("{} connection failed", route.label())));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Forge {
@@ -49,26 +126,117 @@ fn public_json(url: &Url, stop: Stop<'_>) -> Result<Value> {
         "gitee.com" => std::env::var("GITEE_TOKEN").ok(),
         _ => bail!("Unknown remote service"),
     };
+    let token = token
+        .as_deref()
+        .filter(|token| !token.is_empty() && !token.chars().any(char::is_control));
+    routed(host, stop, |route, attempt| {
+        request_json(url, token, stop, route, attempt)
+    })
+}
+
+#[cfg(windows)]
+fn private_windows_tls() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?.join("tls");
+    let helper = directory.join("curl.exe");
+    let ca_file = directory.join("windows-trusted-roots.pem");
+    (helper.is_file() && ca_file.is_file()).then_some((helper, ca_file))
+}
+
+fn curl_command() -> Command {
+    #[cfg(windows)]
+    if let Some((helper, ca_file)) = private_windows_tls() {
+        let mut command = Command::new(helper);
+        command.args(["-q", "--ca-native", "--cacert"]).arg(ca_file);
+        return command;
+    }
     let mut command = Command::new("curl");
+    command.arg("-q");
+    command
+}
+
+fn fetch_gitskills(url: &Url, limit: u64, stop: Stop<'_>) -> Result<Option<Vec<u8>>> {
+    let host = url.host_str().context("Missing index hostname")?;
+    routed(host, stop, |route, attempt| {
+        let mut command = curl_command();
+        command
+            .env("LC_ALL", "C")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GITEE_TOKEN")
+            .stdin(Stdio::null())
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--proto",
+                if url.scheme() == "http" {
+                    "=http"
+                } else {
+                    "=https"
+                },
+                "--connect-timeout",
+                if attempt == RouteAttempt::WithFallback {
+                    "1"
+                } else {
+                    "2"
+                },
+                "--max-time",
+                "2",
+                "--max-filesize",
+                &limit.to_string(),
+                "--url",
+                url.as_str(),
+            ]);
+        route.apply(&mut command);
+        if url.scheme() == "http" {
+            // The configured index accepts HTTP only on an explicit IP loopback origin.
+            command.args(["--noproxy", "*"]);
+        }
+        let output = capture_command(&mut command, stop, Some(limit))?;
+        if output.status.success() {
+            return Ok(Some(output.stdout));
+        }
+        let message = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(22) && message.contains("returned error: 404") {
+            return Ok(None);
+        }
+        if curl_transport_failure(output.status.code()) {
+            return Err(TransportFailure(format!("GitSkills index · {}", message.trim())).into());
+        }
+        bail!("GitSkills index · {}", message.trim())
+    })
+}
+
+fn curl_transport_failure(code: Option<i32>) -> bool {
+    matches!(
+        code,
+        Some(5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 60 | 92 | 97)
+    )
+}
+
+fn request_json(
+    url: &Url,
+    token: Option<&str>,
+    stop: Stop<'_>,
+    route: &Route,
+    attempt: RouteAttempt,
+) -> Result<Value> {
+    let host = url.host_str().context("Missing service hostname")?;
+    let mut command = curl_command();
     command.env("LC_ALL", "C").args([
-        "-q",
         "--silent",
         "--show-error",
         "--fail",
+        "--compressed",
         "--proto",
         "=https",
         "--connect-timeout",
         "8",
         "--max-time",
         "25",
-        "--retry",
-        "1",
-        "--retry-delay",
-        "1",
-        "--retry-max-time",
-        "30",
         "--max-filesize",
-        "67108864",
+        &JSON_OUTPUT_LIMIT.to_string(),
         "--user-agent",
         "Squirrel-Skill-Manager",
         "--header",
@@ -78,7 +246,25 @@ fn public_json(url: &Url, stop: Stop<'_>) -> Result<Value> {
         "--url",
         url.as_str(),
     ]);
-    if let Some(token) = token.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+    if attempt == RouteAttempt::WithFallback {
+        command.args([
+            "--speed-limit",
+            SLOW_TRANSFER_BYTES,
+            "--speed-time",
+            SLOW_TRANSFER_SECONDS,
+        ]);
+    } else if attempt == RouteAttempt::Only {
+        command.args([
+            "--retry",
+            "1",
+            "--retry-delay",
+            "1",
+            "--retry-max-time",
+            "30",
+        ]);
+    }
+    route.apply(&mut command);
+    if let Some(token) = token {
         let mut headers = tempfile::tempfile()?;
         writeln!(headers, "Authorization: Bearer {token}")?;
         headers.rewind()?;
@@ -86,18 +272,117 @@ fn public_json(url: &Url, stop: Stop<'_>) -> Result<Value> {
     } else {
         command.stdin(Stdio::null());
     }
-    let result = command_output(&mut command, stop).context("Could not read the remote API")?;
-    ensure!(
-        result.status.success(),
-        "{host} · {}",
-        String::from_utf8_lossy(&result.stderr).trim()
-    );
+    let result = capture_command(&mut command, stop, Some(JSON_OUTPUT_LIMIT))
+        .context("Could not read the remote API")?;
+    if !result.status.success() {
+        let message = format!(
+            "{host} · {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+        if result.status.code() == Some(63) {
+            return Err(ResponseTooLarge(JSON_OUTPUT_LIMIT).into());
+        }
+        if curl_transport_failure(result.status.code()) {
+            return Err(TransportFailure(message).into());
+        }
+        bail!("{message}");
+    }
     serde_json::from_slice(&result.stdout).with_context(|| format!("{host} returned invalid JSON"))
 }
 
 impl Default for Forge {
     fn default() -> Self {
         Self { get: public_json }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn two_routes() -> Vec<Route> {
+        let route = proxy::routes_for("localhost").remove(0);
+        vec![route.clone(), route]
+    }
+
+    #[test]
+    fn tries_one_alternate_for_a_transport_failure() -> Result<()> {
+        let mut attempts = 0;
+        let answer = try_routes(
+            "slow-transfer.invalid",
+            &two_routes(),
+            None,
+            |_, attempt| {
+                attempts += 1;
+                if attempt == RouteAttempt::WithFallback {
+                    return Err(TransportFailure("slow transfer".into()).into());
+                }
+                assert!(attempt == RouteAttempt::Final);
+                Ok("response")
+            },
+        )?;
+        assert_eq!(answer, "response");
+        assert_eq!(attempts, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_http_failures_and_cancellation_without_switching() {
+        assert!(curl_transport_failure(Some(28)));
+        assert!(!curl_transport_failure(Some(22)));
+        assert!(git_transport_failure(
+            "Operation too slow. Less than 65536 bytes/sec"
+        ));
+        assert!(!git_transport_failure(
+            "The requested URL returned error: 429"
+        ));
+
+        let routes = two_routes();
+        let mut attempts = 0;
+        let result: Result<()> = try_routes("http-failure.invalid", &routes, None, |_, _| {
+            attempts += 1;
+            bail!("HTTP 403")
+        });
+        assert_eq!(attempts, 1);
+        assert_eq!(result.unwrap_err().to_string(), "HTTP 403");
+
+        let cancelled = Cell::new(false);
+        let mut attempts = 0;
+        let result: Result<()> = try_routes(
+            "canceled-transfer.invalid",
+            &routes,
+            Some(&|| cancelled.get()),
+            |_, _| {
+                attempts += 1;
+                cancelled.set(true);
+                Err(TransportFailure("slow transfer".into()).into())
+            },
+        );
+        assert_eq!(attempts, 1);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn oversized_stdout_fixture() -> Result<()> {
+        if std::env::var_os("SQU_TEST_OVERSIZED_STDOUT").is_some() {
+            std::io::stdout().write_all(&[b'x'; 1024])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_rejects_oversized_decoded_output() -> Result<()> {
+        let mut child = Command::new(std::env::current_exe()?);
+        child.args([
+            "--exact",
+            "remote::transport_tests::oversized_stdout_fixture",
+            "--nocapture",
+        ]);
+        child.env("SQU_TEST_OVERSIZED_STDOUT", "1");
+        let error = capture_command(&mut child, None, Some(256)).unwrap_err();
+        assert!(error.is::<ResponseTooLarge>());
+        Ok(())
     }
 }
 
@@ -136,6 +421,7 @@ pub struct Catalog {
     branch: String,
     nodes: Vec<Node>,
     git: Option<TempDir>,
+    history_complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -171,9 +457,51 @@ impl Catalog {
         )?;
         Self::git_tree(repo, branch, tmp, "FETCH_HEAD", None)
     }
-    fn git_history(repo: &str, branch: &str, done: &dyn Fn() -> bool) -> Result<Self> {
+
+    fn git_tip(repo: &str, branch: &str, done: &dyn Fn() -> bool) -> Result<Self> {
         endpoint(repo, &[])?;
         let tmp = tempfile::tempdir()?;
+        let stop = Some(done);
+        let branch = if branch.is_empty() || branch == "HEAD" {
+            let output = run_git(
+                tmp.path(),
+                &["ls-remote", "--symref", "--exit-code", "--", repo, "HEAD"],
+                stop,
+            )?;
+            std::str::from_utf8(&output)?
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("ref: refs/heads/")?
+                        .strip_suffix("\tHEAD")
+                })
+                .context("Could not identify the default branch")?
+                .to_owned()
+        } else {
+            branch.to_owned()
+        };
+        ensure!(
+            !branch.starts_with('-') && !branch.contains([':', '\0']),
+            "Invalid Git ref"
+        );
+        run_git(tmp.path(), &["init", "--bare", "--quiet"], stop)?;
+        run_git(
+            tmp.path(),
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                "--filter=blob:none",
+                "--",
+                repo,
+                &branch,
+            ],
+            stop,
+        )?;
+        Self::git_tree(repo, &branch, tmp, "FETCH_HEAD", stop)
+    }
+    fn git_history(repo: &str, branch: &str, done: &dyn Fn() -> bool) -> Result<Self> {
+        endpoint(repo, &[])?;
         let mut args = vec![
             "clone",
             "--quiet",
@@ -189,16 +517,17 @@ impl Catalog {
             );
             args.extend(["--branch", branch]);
         }
-        args.extend(["--", repo, "."]);
-        run_git(tmp.path(), &args, Some(done))?;
+        let tmp = clone_git_repository(repo, &args, Some(done))?;
         let branch = run_git(tmp.path(), &["symbolic-ref", "--short", "HEAD"], Some(done))?;
-        Self::git_tree(
+        let mut catalog = Self::git_tree(
             repo,
             std::str::from_utf8(&branch)?.trim(),
             tmp,
             "HEAD",
             Some(done),
-        )
+        )?;
+        catalog.history_complete = true;
+        Ok(catalog)
     }
     fn git_tree(repo: &str, branch: &str, tmp: TempDir, rev: &str, stop: Stop<'_>) -> Result<Self> {
         let tree = run_git(tmp.path(), &["ls-tree", "-r", "-z", rev], stop)?;
@@ -221,6 +550,7 @@ impl Catalog {
             branch: branch.into(),
             nodes,
             git: Some(tmp),
+            history_complete: false,
         })
     }
     fn origin(&self, path: &str) -> Origin {
@@ -367,10 +697,39 @@ fn skill_manifest(path: &Path, prefix: &str) -> bool {
 
 // Only automatic discovery has a deadline. Stop Git's HTTPS helpers with their parent.
 fn command_output(command: &mut Command, stop: Stop<'_>) -> Result<Output> {
-    let Some(stop) = stop else {
+    capture_command(command, stop, None)
+}
+
+fn stop_child(child: &mut Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    #[cfg(windows)]
+    {
+        // taskkill /T includes the Git transport helpers created by this child.
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(())
+}
+
+fn capture_command(
+    command: &mut Command,
+    stop: Stop<'_>,
+    max_stdout: Option<u64>,
+) -> Result<Output> {
+    if stop.is_none() && max_stdout.is_none() {
         return Ok(command.output()?);
-    };
-    ensure!(!stop(), "Origin lookup stopped");
+    }
+    ensure!(!stop.is_some_and(|stop| stop()), "Origin lookup stopped");
     // Files let the child write freely while we poll for cancellation, even for a large Git tree.
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -384,44 +743,141 @@ fn command_output(command: &mut Command, stop: Stop<'_>) -> Result<Output> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if stop() {
-            #[cfg(unix)]
-            {
-                use rustix::process::{Pid, Signal, kill_process_group};
-                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            }
-            #[cfg(windows)]
-            {
-                // taskkill /T includes the Git transport helpers created by this child.
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = child.kill();
-            child.wait()?;
+        if stop.is_some_and(|stop| stop()) {
+            stop_child(&mut child)?;
             bail!("Origin lookup stopped");
+        }
+        if let Some(limit) = max_stdout
+            && stdout.metadata()?.len() > limit
+        {
+            stop_child(&mut child)?;
+            return Err(ResponseTooLarge(limit).into());
         }
         thread::sleep(Duration::from_millis(25));
     };
-    fn contents(file: &mut fs::File) -> std::io::Result<Vec<u8>> {
+    fn contents(file: &mut fs::File, limit: Option<u64>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         file.rewind()?;
-        file.read_to_end(&mut bytes)?;
+        if let Some(limit) = limit {
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(ResponseTooLarge(limit).into());
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
         Ok(bytes)
     }
     Ok(Output {
         status,
-        stdout: contents(&mut stdout)?,
-        stderr: contents(&mut stderr)?,
+        stdout: contents(&mut stdout, max_stdout)?,
+        stderr: contents(&mut stderr, None)?,
     })
 }
 
 fn run_git(dir: &Path, args: &[&str], stop: Stop<'_>) -> Result<Vec<u8>> {
+    if matches!(args.first().copied(), Some("fetch" | "ls-remote"))
+        && let Some(url) = args
+            .iter()
+            .find_map(|arg| Url::parse(arg).ok().filter(|url| url.scheme() == "https"))
+        && let Some(host) = url.host_str()
+    {
+        return routed(host, stop, |route, attempt| {
+            run_git_command(
+                dir,
+                args,
+                stop,
+                Some(route),
+                attempt == RouteAttempt::WithFallback,
+            )
+        });
+    }
+    run_git_command(dir, args, stop, None, false)
+}
+
+fn clone_git_repository(repo: &str, args: &[&str], stop: Stop<'_>) -> Result<TempDir> {
+    let url = Url::parse(repo)?;
+    let host = url.host_str().context("Missing Git service hostname")?;
+    let mut args = args.to_vec();
+    args.extend(["--", repo, "."]);
+    routed(host, stop, |route, attempt| {
+        let dir = tempfile::tempdir()?;
+        run_git_command(
+            dir.path(),
+            &args,
+            stop,
+            Some(route),
+            attempt == RouteAttempt::WithFallback,
+        )?;
+        Ok(dir)
+    })
+}
+
+fn git_transport_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    !message.contains("requested url returned error:")
+        && !message.contains("authentication failed")
+        && !message.contains("proxy authentication")
+        && [
+            "could not resolve",
+            "failed to connect",
+            "could not connect",
+            "connection timed out",
+            "operation timed out",
+            "operation too slow",
+            "connection reset",
+            "empty reply from server",
+            "failure when receiving data",
+            "ssl certificate problem",
+            "ssl connect error",
+            "schannel:",
+            "http/2 stream",
+            "curl 18",
+            "curl 28",
+            "curl 35",
+            "curl 52",
+            "curl 55",
+            "curl 56",
+            "curl 60",
+            "curl 92",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+}
+
+fn run_git_command(
+    dir: &Path,
+    args: &[&str],
+    stop: Stop<'_>,
+    route: Option<&Route>,
+    can_switch: bool,
+) -> Result<Vec<u8>> {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let (speed, seconds) = if can_switch {
+        (SLOW_TRANSFER_BYTES, SLOW_TRANSFER_SECONDS)
+    } else {
+        ("1000", "15")
+    };
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    if route.is_some()
+        && let Some((_, ca_file)) = private_windows_tls()
+    {
+        // Git uses a separate TLS stack. Keep the CA override scoped to this HTTPS child.
+        let mut ca_setting = std::ffi::OsString::from("http.sslCAInfo=");
+        ca_setting.push(ca_file);
+        command
+            .args([
+                "-c",
+                "http.sslBackend=openssl",
+                "-c",
+                "http.sslVerify=true",
+                "-c",
+            ])
+            .arg(ca_setting)
+            .env_remove("GIT_SSL_NO_VERIFY")
+            .env_remove("GIT_SSL_CAINFO");
+    }
     command
         .current_dir(dir)
         .args([
@@ -430,9 +886,9 @@ fn run_git(dir: &Path, args: &[&str], stop: Stop<'_>) -> Result<Vec<u8>> {
             "-c",
             "credential.helper=",
             "-c",
-            "http.lowSpeedLimit=1000",
+            &format!("http.lowSpeedLimit={speed}"),
             "-c",
-            "http.lowSpeedTime=15",
+            &format!("http.lowSpeedTime={seconds}"),
         ])
         .args(args)
         .env("LC_ALL", "C")
@@ -441,16 +897,24 @@ fn run_git(dir: &Path, args: &[&str], stop: Stop<'_>) -> Result<Vec<u8>> {
         .env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::null());
+    if let Some(route) = route {
+        route.apply(&mut command);
+    }
     let output = command_output(&mut command, stop)?;
-    ensure!(
-        output.status.success(),
-        "Git · {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !output.status.success() {
+        let message = format!("Git · {}", String::from_utf8_lossy(&output.stderr).trim());
+        if route.is_some() && git_transport_failure(&message) {
+            return Err(TransportFailure(message).into());
+        }
+        bail!("{message}");
+    }
     Ok(output.stdout)
 }
 
 fn api_unavailable(error: &anyhow::Error) -> bool {
+    if error.is::<TransportFailure>() {
+        return true;
+    }
     let message = format!("{error:#}");
     [
         "returned error: 403",
@@ -475,6 +939,17 @@ fn read_catalog<T>(cat: &Catalog, mut read: impl FnMut(&Catalog) -> Result<T>) -
         result => result,
     }
 }
+
+#[derive(Debug)]
+struct TruncatedTree;
+
+impl std::fmt::Display for TruncatedTree {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The server returned an incomplete repository tree")
+    }
+}
+
+impl std::error::Error for TruncatedTree {}
 
 impl Forge {
     fn branch(&self, repo: &str, stop: Stop<'_>) -> Result<String> {
@@ -504,10 +979,7 @@ impl Forge {
         let mut url = endpoint(repo, &["git", "trees", &branch])?;
         url.query_pairs_mut().append_pair("recursive", "1");
         let mut data = (self.get)(&url, stop)?;
-        ensure!(
-            data["truncated"] != true,
-            "The server returned an incomplete repository tree"
-        );
+        ensure!(data["truncated"] != true, TruncatedTree);
         let mut nodes: Vec<Node> = serde_json::from_value(
             data.get_mut("tree")
                 .context("The server did not return a repository tree")?
@@ -519,6 +991,7 @@ impl Forge {
             branch,
             nodes,
             git: None,
+            history_complete: false,
         })
     }
 
@@ -747,7 +1220,8 @@ impl Manifests {
             tips.entry(n.sha.clone()).or_default().push(n.path.clone());
             versions.insert(n.path.clone(), HashSet::new());
         }
-        if let Some(dir) = &cat.git
+        if cat.history_complete
+            && let Some(dir) = &cat.git
             && !versions.is_empty()
         {
             let mut moved = HashSet::new();
@@ -784,7 +1258,7 @@ impl Manifests {
             branch: cat.branch.clone(),
             tips,
             past,
-            historical: cat.git.is_some(),
+            historical: cat.history_complete,
             loading_history: Mutex::new(()),
         })
     }
@@ -863,11 +1337,17 @@ enum Index {
 }
 
 const MAX_INDEX_REPOS: usize = 5;
+const TREE_API_BUDGET: Duration = Duration::from_secs(9);
+const EXACT_PATH_BUDGET: Duration = Duration::from_secs(2);
+const SPECULATIVE_HISTORY_BUDGET: Duration = Duration::from_secs(8);
 type Repository = (String, String);
+type GitCatalog = fn(&str, &str, &dyn Fn() -> bool) -> Result<Catalog>;
 
 struct Candidate {
     repo: Repository,
     exact_blob: bool,
+    manifest_path: Option<String>,
+    stale_path: bool,
     loose_name: bool,
     named: bool,
 }
@@ -886,6 +1366,7 @@ struct SearchCache {
     manifests: BTreeMap<Repository, Arc<Manifests>>,
     loading_trees: HashMap<Repository, Arc<Mutex<()>>>,
     stars: HashMap<String, Option<u64>>,
+    default_branches: HashMap<String, String>,
     confirmed_collections: HashSet<Repository>,
 }
 
@@ -922,7 +1403,9 @@ pub struct Search {
     forge: Forge,
     cache: Arc<Mutex<SearchCache>>,
     code_search: bool,
-    history: fn(&str, &str, &dyn Fn() -> bool) -> Result<Catalog>,
+    tip: GitCatalog,
+    history: GitCatalog,
+    gitskills: Option<Arc<GitSkills>>,
 }
 
 impl Search {
@@ -931,7 +1414,13 @@ impl Search {
             forge,
             cache: Arc::default(),
             code_search: github_token().is_some(),
+            tip: Catalog::git_tip,
             history: Catalog::git_history,
+            gitskills: if cfg!(test) {
+                None
+            } else {
+                GitSkills::configured().map(Arc::new)
+            },
         }
     }
 
@@ -967,13 +1456,20 @@ impl Search {
             .as_ref()
             .ok()
             .and_then(|d| d["stargazers_count"].as_u64());
-        self.cache
-            .lock()
-            .unwrap()
+        let mut cache = self.cache.lock().unwrap();
+        let repo = repo.to_ascii_lowercase();
+        cache
             .stars
-            .entry(repo.to_ascii_lowercase())
+            .entry(repo.clone())
             .and_modify(|count| *count = stars.or(*count))
             .or_insert(stars);
+        if let Some(branch) = data
+            .as_ref()
+            .ok()
+            .and_then(|d| d["default_branch"].as_str())
+        {
+            cache.default_branches.insert(repo, branch.to_owned());
+        }
         data
     }
 
@@ -1036,16 +1532,20 @@ impl Search {
         done: &dyn Fn() -> bool,
     ) -> Result<Arc<Manifests>> {
         let key = (index.repo.clone(), index.branch.clone());
+        let cached = || {
+            self.cache
+                .lock()
+                .unwrap()
+                .manifests
+                .get(&key)
+                .filter(|i| i.historical)
+                .cloned()
+        };
+        if let Some(full) = cached() {
+            return Ok(full);
+        }
         let _loading = lookup_lock(&index.loading_history, done)?;
-        if let Some(full) = self
-            .cache
-            .lock()
-            .unwrap()
-            .manifests
-            .get(&key)
-            .filter(|i| i.historical)
-            .cloned()
-        {
+        if let Some(full) = cached() {
             return Ok(full);
         }
         let cat = (self.history)(&index.repo, &index.branch, done)?;
@@ -1054,12 +1554,23 @@ impl Search {
 
     fn load_tree(&self, candidate: &Repository, done: &dyn Fn() -> bool) -> Result<Arc<Manifests>> {
         let (repo, branch) = candidate;
+        let deadline = Instant::now() + TREE_API_BUDGET;
+        let api_done = || done() || Instant::now() >= deadline;
         let resolved = if branch.is_empty() || branch == "HEAD" {
-            self.metadata(repo, done).and_then(|data| {
-                data["default_branch"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .context("Could not identify the default branch")
+            let cached = self
+                .cache
+                .lock()
+                .unwrap()
+                .default_branches
+                .get(&repo.to_ascii_lowercase())
+                .cloned();
+            cached.map(Ok).unwrap_or_else(|| {
+                self.metadata(repo, &api_done).and_then(|data| {
+                    data["default_branch"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .context("Could not identify the default branch")
+                })
             })
         } else {
             Ok(branch.clone())
@@ -1082,11 +1593,17 @@ impl Search {
                 return Ok(index);
             }
         }
-        let tree = resolved.and_then(|name| self.forge.catalog_http(repo, &name, Some(done)));
+        let tree = resolved.and_then(|name| self.forge.catalog_http(repo, &name, Some(&api_done)));
         let cat = match tree {
-            Err(e) if api_unavailable(&e) => {
-                (self.history)(repo, branch, done).with_context(|| {
-                    format!("The API is unavailable ({e}) and Git verification failed")
+            Err(e)
+                if !done()
+                    && (api_unavailable(&e)
+                        || e.is::<TruncatedTree>()
+                        || e.is::<ResponseTooLarge>()
+                        || Instant::now() >= deadline) =>
+            {
+                (self.tip)(repo, &key.1, done).with_context(|| {
+                    format!("The API tree could not be read ({e}) and Git tip verification failed")
                 })?
             }
             result => result?,
@@ -1126,7 +1643,6 @@ impl Search {
         &self,
         candidates: &[(String, String)],
         skill: &Skill,
-        history: bool,
         done: &dyn Fn() -> bool,
         error: &mut Option<anyhow::Error>,
     ) {
@@ -1134,13 +1650,49 @@ impl Search {
             if done() {
                 break;
             }
-            if history
-                && let Some(best) = self.cached_origin(&skill.manifest_oid, None)
+            if let Err(e) = self.verify(candidate, skill, false, done) {
+                *error = Some(e);
+            }
+        }
+    }
+
+    fn check_histories(
+        &self,
+        candidates: &[Repository],
+        skill: &Skill,
+        trusted: impl Fn(&Repository) -> bool,
+        speculative_deadline: &OnceLock<Instant>,
+        done: &dyn Fn() -> bool,
+        error: &mut Option<anyhow::Error>,
+    ) {
+        for candidate in candidates {
+            if done() {
+                break;
+            }
+            if let Some(best) = self.cached_origin(&skill.manifest_oid, None)
                 && self.outranks(&best.repo, &candidate.0)
             {
                 continue;
             }
-            if let Err(e) = self.verify(candidate, skill, history, done) {
+            let index = self.cache.lock().unwrap().manifests.get(candidate).cloned();
+            let Some(index) = index.filter(|index| index.needs_history(&skill.manifest_oid)) else {
+                continue;
+            };
+            let result = if trusted(candidate) {
+                self.with_history(&index, done)
+            } else {
+                let deadline = *speculative_deadline
+                    .get_or_init(|| Instant::now() + SPECULATIVE_HISTORY_BUDGET);
+                let stop = || done() || Instant::now() >= deadline;
+                self.with_history(&index, &stop).map_err(|e| {
+                    if !done() && Instant::now() >= deadline {
+                        anyhow!("Speculative repository history exceeded its verification budget")
+                    } else {
+                        e
+                    }
+                })
+            };
+            if let Err(e) = result {
                 *error = Some(e);
             }
         }
@@ -1151,6 +1703,7 @@ impl Search {
         skill: &Skill,
         collections: &[(String, String)],
         previous: Option<&Origin>,
+        speculative_deadline: &OnceLock<Instant>,
         done: impl Fn() -> bool,
     ) -> Result<Option<Origin>> {
         let mut candidates = Vec::new();
@@ -1175,7 +1728,7 @@ impl Search {
             }
         }
         let mut error = None;
-        self.check(&candidates, skill, false, &done, &mut error);
+        self.check(&candidates, skill, &done, &mut error);
         // A recheck must verify the saved path even if a higher-star competitor already matched.
         let (saved, others) = candidates.split_at(usize::from(previous.is_some()));
         if let Some(repo) = saved.first()
@@ -1184,7 +1737,18 @@ impl Search {
         {
             error = Some(e);
         }
-        self.check(others, skill, true, &done, &mut error);
+        self.check_histories(
+            others,
+            skill,
+            |repo| {
+                collections
+                    .iter()
+                    .any(|known| known.0.eq_ignore_ascii_case(&repo.0))
+            },
+            speculative_deadline,
+            &done,
+            &mut error,
+        );
         match self.cached_origin(&skill.manifest_oid, None) {
             Some(origin) => Ok(Some(origin)),
             None => error.map_or(Ok(None), Err),
@@ -1242,6 +1806,7 @@ impl Search {
                 .context("Missing GitHub repository name")?;
             let same_blob =
                 index == Index::Code && row["sha"].as_str() == Some(&skill.manifest_oid);
+            let path = row["path"].as_str();
             let same_dir = row["path"]
                 .as_str()
                 .and_then(|p| p.strip_suffix("/SKILL.md"))
@@ -1258,6 +1823,12 @@ impl Search {
                     repo["default_branch"].as_str().unwrap_or("").to_owned(),
                 ),
                 exact_blob: same_blob,
+                manifest_path: path
+                    .filter(|p| {
+                        same_blob && (*p == "SKILL.md" || p.ends_with("/SKILL.md")) && relative(p)
+                    })
+                    .map(str::to_owned),
+                stale_path: false,
                 loose_name: index == Index::Name && !same_repo,
                 named: same_dir || same_repo,
             });
@@ -1267,6 +1838,65 @@ impl Search {
             ranked.sort_by_key(|c| !c.exact_blob);
         }
         Ok((ranked, data["incomplete_results"] == true))
+    }
+
+    fn indexed_path_is_stale(
+        &self,
+        candidate: &Candidate,
+        skill: &Skill,
+        done: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(path) = candidate.manifest_path.as_deref() else {
+            return false;
+        };
+        if self
+            .cache
+            .lock()
+            .unwrap()
+            .manifests
+            .contains_key(&candidate.repo)
+        {
+            return false;
+        }
+        let (repo, branch) = &candidate.repo;
+        let mut parts = vec!["contents"];
+        parts.extend(path.split('/'));
+        let Ok(mut url) = endpoint(repo, &parts) else {
+            return false;
+        };
+        if !branch.is_empty() && branch != "HEAD" {
+            url.query_pairs_mut().append_pair("ref", branch);
+        }
+        let cutoff = Instant::now() + EXACT_PATH_BUDGET;
+        let path_done = || done() || Instant::now() >= cutoff;
+        match (self.forge.get)(&url, Some(&path_done)) {
+            Ok(value) => value["sha"]
+                .as_str()
+                .is_some_and(|sha| sha != skill.manifest_oid),
+            Err(error) => format!("{error:#}").contains("returned error: 404"),
+        }
+    }
+
+    fn verify_tip_candidate(
+        &self,
+        repository: &Repository,
+        stale_paths: &HashSet<String>,
+        skill: &Skill,
+        done: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let name = repository.0.to_ascii_lowercase();
+        if stale_paths.contains(&name)
+            && let Some(best) = self.cached_origin(&skill.manifest_oid, None)
+        {
+            self.ensure_stars(&repository.0, done);
+            let cache = self.cache.lock().unwrap();
+            if matches!(cache.stars.get(&name), Some(Some(_)))
+                && cache.rank(&best.repo) < cache.rank(&repository.0)
+            {
+                return Ok(());
+            }
+        }
+        self.verify(repository, skill, false, done)
     }
 
     fn github_name(
@@ -1304,7 +1934,7 @@ impl Search {
                     Index::Commits => commits.take().unwrap().join().unwrap(),
                     _ => self.index_page(index, term, done),
                 };
-                let (page, partial) =
+                let (mut page, partial) =
                     match page.and_then(|page| self.candidates(index, skill, page)) {
                         Ok(page) => page,
                         Err(e) => {
@@ -1318,14 +1948,16 @@ impl Search {
                 if !page.is_empty() {
                     saw_candidates.store(true, Ordering::Relaxed);
                 }
-                // Give each name one early tree check while the other queries are in flight.
-                if !tried && let Some(candidate) = page.first().filter(|c| !c.loose_name) {
-                    tried = true;
-                    if admit(&mut checked.lock().unwrap(), &candidate.repo) {
+                // A stale code-index path can be a rename, so keep the repository in the
+                // ranked candidates but let the other index queries run before loading its tree.
+                if !tried && let Some(candidate) = page.first_mut().filter(|c| !c.loose_name) {
+                    candidate.stale_path = self.indexed_path_is_stale(candidate, skill, done);
+                    if !candidate.stale_path && admit(&mut checked.lock().unwrap(), &candidate.repo)
+                    {
+                        tried = true;
                         self.check(
                             std::slice::from_ref(&candidate.repo),
                             skill,
-                            false,
                             done,
                             &mut error,
                         );
@@ -1336,20 +1968,64 @@ impl Search {
         });
         if !tried {
             self.cache.lock().unwrap().sort_candidates(&mut hits);
-            if let Some(candidate) = hits.first()
+            if let Some(candidate) = hits.iter().find(|candidate| !candidate.stale_path)
                 && !done()
                 && admit(&mut checked.lock().unwrap(), &candidate.repo)
             {
                 self.check(
                     std::slice::from_ref(&candidate.repo),
                     skill,
-                    false,
                     done,
                     &mut error,
                 );
             }
         }
         (hits, error)
+    }
+
+    fn gitskills_candidates(&self, skill: &Skill, done: &dyn Fn() -> bool) -> Vec<Candidate> {
+        let Some(index) = &self.gitskills else {
+            return Vec::new();
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stop = || done() || Instant::now() >= deadline;
+        let Ok(hits) = index.lookup(&skill.manifest_oid, |url, limit| {
+            fetch_gitskills(url, limit, Some(&stop))
+        }) else {
+            return Vec::new();
+        };
+        self.rank_gitskills(hits)
+    }
+
+    fn rank_gitskills(&self, mut hits: Vec<crate::gitskills::Hit>) -> Vec<Candidate> {
+        let mut cache = self.cache.lock().unwrap();
+        hits.sort_by_cached_key(|hit| {
+            let repo = hit.repo.to_ascii_lowercase();
+            let stars = cache.stars.get(&repo).copied().flatten().or(hit.stars);
+            (Reverse(stars), repo, hit.manifest_path.clone())
+        });
+        let mut seen = HashSet::new();
+        hits.into_iter()
+            .filter_map(|hit| {
+                let repo = hit.repo.to_ascii_lowercase();
+                if !seen.insert(repo.clone()) {
+                    return None;
+                }
+                if hit.stars.is_some() {
+                    let stars = cache.stars.entry(repo).or_default();
+                    *stars = stars.or(hit.stars);
+                }
+                Some(Candidate {
+                    repo: (hit.repo, String::new()),
+                    exact_blob: true,
+                    loose_name: false,
+                    named: false,
+                    manifest_path: Some(hit.manifest_path),
+                    stale_path: false,
+                })
+            })
+            .take(2)
+            .collect()
     }
 
     pub fn discover(
@@ -1364,7 +2040,37 @@ impl Search {
         {
             return Ok(Some(origin));
         }
-        let checked = Mutex::new(Vec::new());
+        let indexed = if previous.is_none() {
+            self.gitskills_candidates(skill, &done)
+        } else {
+            Vec::new()
+        };
+        if !indexed.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(7);
+            let stop = || done() || Instant::now() >= deadline;
+            for candidate in &indexed {
+                if stop() {
+                    break;
+                }
+                if self
+                    .cached_origin(&skill.manifest_oid, None)
+                    .is_some_and(|best| self.outranks(&best.repo, &candidate.repo.0))
+                {
+                    continue;
+                }
+                let _ = self.verify(&candidate.repo, skill, false, &stop);
+            }
+            if let Some(origin) = self.cached_origin(&skill.manifest_oid, None) {
+                return Ok(Some(origin));
+            }
+        }
+        let checked = Mutex::new(
+            indexed
+                .iter()
+                .map(|candidate| candidate.repo.clone())
+                .collect(),
+        );
+        let speculative_deadline = OnceLock::new();
         let saw_candidates = AtomicBool::new(false);
         // Give verification the remaining budget once either name has returned candidates.
         let index_deadline = Instant::now() + Duration::from_secs(15);
@@ -1376,7 +2082,11 @@ impl Search {
         let error = thread::scope(|scope| {
             let hints =
                 (previous.is_some() || !skill.github_repos.is_empty() || !collections.is_empty())
-                    .then(|| scope.spawn(|| self.hints(skill, collections, previous, &done)));
+                    .then(|| {
+                        scope.spawn(|| {
+                            self.hints(skill, collections, previous, &speculative_deadline, &done)
+                        })
+                    });
             let other = (!skill.name.eq_ignore_ascii_case(&skill.id))
                 .then(|| scope.spawn(|| by_name(&skill.id)));
             let (mut hits, mut error) = by_name(&skill.name);
@@ -1387,6 +2097,17 @@ impl Search {
             }
 
             self.cache.lock().unwrap().sort_candidates(&mut hits);
+            let trusted_history: HashSet<_> = hits
+                .iter()
+                .chain(&indexed)
+                .filter(|hit| hit.exact_blob || hit.named)
+                .map(|hit| hit.repo.0.to_ascii_lowercase())
+                .collect();
+            let stale_paths: HashSet<_> = hits
+                .iter()
+                .filter(|hit| hit.stale_path)
+                .map(|hit| hit.repo.0.to_ascii_lowercase())
+                .collect();
             let mut checked = checked.lock().unwrap().clone();
             for hit in hits {
                 if checked.len() == MAX_INDEX_REPOS {
@@ -1400,15 +2121,21 @@ impl Search {
             }
             // Current trees are independent. Keep history checks in rank order so a better
             // verified source still avoids cloning the history of a lower-ranked repository.
-            for pair in checked.chunks(2) {
+            let mut tips = checked.clone();
+            tips.sort_by_cached_key(|(repo, _)| stale_paths.contains(&repo.to_ascii_lowercase()));
+            let first_stale =
+                tips.partition_point(|(repo, _)| !stale_paths.contains(&repo.to_ascii_lowercase()));
+            let (fresh, stale) = tips.split_at(first_stale);
+            for pair in fresh.chunks(2).chain(stale.chunks(2)) {
                 if done() {
                     break;
                 }
                 thread::scope(|scope| {
-                    let second = pair
-                        .get(1)
-                        .map(|r| scope.spawn(|| self.verify(r, skill, false, &done)));
-                    if let Err(e) = self.verify(&pair[0], skill, false, &done) {
+                    let second = pair.get(1).map(|r| {
+                        scope.spawn(|| self.verify_tip_candidate(r, &stale_paths, skill, &done))
+                    });
+                    if let Err(e) = self.verify_tip_candidate(&pair[0], &stale_paths, skill, &done)
+                    {
                         error = Some(e);
                     }
                     if let Some(second) = second
@@ -1418,7 +2145,14 @@ impl Search {
                     }
                 });
             }
-            self.check(&checked, skill, true, &done, &mut error);
+            self.check_histories(
+                &checked,
+                skill,
+                |repo| trusted_history.contains(&repo.0.to_ascii_lowercase()),
+                &speculative_deadline,
+                &done,
+                &mut error,
+            );
             if let Some(hints) = hints {
                 error = error.or(hints.join().unwrap().err());
             }
@@ -1441,8 +2175,36 @@ pub(crate) mod tests {
         search.discover(skill, &[], None, || false)
     }
 
+    #[test]
+    fn gitskills_prefers_ranked_distinct_repositories() {
+        let search = Search::new(Forge { get: fixture });
+        let hit = |repo: &str, manifest_path: &str, stars| crate::gitskills::Hit {
+            repo: format!("https://github.com/{repo}"),
+            manifest_path: manifest_path.to_owned(),
+            stars,
+        };
+        search
+            .cache
+            .lock()
+            .unwrap()
+            .stars
+            .insert("https://github.com/demo/now-popular".to_owned(), Some(900));
+        let ranked = search.rank_gitskills(vec![
+            hit("demo/no-rank", "SKILL.md", None),
+            hit("demo/snapshot-leader", "z/SKILL.md", Some(450)),
+            hit("Demo/Snapshot-Leader", "a/SKILL.md", Some(450)),
+            hit("demo/now-popular", "SKILL.md", Some(30)),
+            hit("demo/smaller", "SKILL.md", Some(100)),
+        ]);
+        assert_eq!(ranked.len(), 2);
+        assert!(ranked[0].repo.0.ends_with("/now-popular"));
+        assert!(ranked[1].repo.0.ends_with("/Snapshot-Leader"));
+        assert_eq!(ranked[1].manifest_path.as_deref(), Some("a/SKILL.md"));
+    }
+
     pub fn search_with_fixture_history(forge: Forge) -> Search {
         Search {
+            tip: tip_fixture,
             history: history_fixture,
             ..Search::new(forge)
         }
@@ -1527,7 +2289,15 @@ pub(crate) mod tests {
             "---\nname: review\n---\nnew version\n",
         )?;
         commit()?;
-        Catalog::git_tree(repo, "main", tmp, "HEAD", None)
+        let mut catalog = Catalog::git_tree(repo, "main", tmp, "HEAD", None)?;
+        catalog.history_complete = true;
+        Ok(catalog)
+    }
+
+    fn tip_fixture(repo: &str, branch: &str, done: &dyn Fn() -> bool) -> Result<Catalog> {
+        let mut catalog = history_fixture(repo, branch, done)?;
+        catalog.history_complete = false;
+        Ok(catalog)
     }
 
     #[test]
@@ -1758,6 +2528,10 @@ pub(crate) mod tests {
                 "/repos/weather/observatory/git/trees/trunk" => Ok(
                     json!({"tree":[{"type":"blob","mode":"100644","path":"stations/north/SKILL.md","sha":"ce013625030ba8dba906f756967f9e9ca394464a"}]}),
                 ),
+                "/repos/weather/observatory/contents/old/SKILL.md" => {
+                    assert!(url.query_pairs().any(|(k, v)| k == "ref" && v == "trunk"));
+                    bail!("curl: (22) The requested URL returned error: 404")
+                }
                 "/search/repositories" | "/search/commits" => Ok(json!({"items":[]})),
                 p if p.starts_with("/repos/team-") => fixture(url, None),
                 _ => panic!("Unexpected request {url}"),
@@ -1771,6 +2545,69 @@ pub(crate) mod tests {
         assert_eq!(
             origin.to_string(),
             "https://github.com/weather/observatory/tree/trunk/stations/north"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_indexed_path_cannot_confirm_an_ambiguous_tree() -> Result<()> {
+        const OID: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let mut search = Search::new(Forge {
+            get: |url, _| match url.path() {
+                "/search/code" => Ok(json!({"items":[{
+                    "repository":{"full_name":"team/forecast","default_branch":"main","stargazers_count":3},
+                    "path":"skills/north/SKILL.md",
+                    "sha":OID
+                }]})),
+                "/repos/team/forecast/contents/skills/north/SKILL.md" => {
+                    Ok(json!({"sha":OID,"type":"file"}))
+                }
+                "/repos/team/forecast/git/trees/main" => Ok(json!({"tree":[
+                    {"type":"blob","mode":"100644","path":"skills/north/SKILL.md","sha":OID},
+                    {"type":"blob","mode":"100644","path":"skills/south/SKILL.md","sha":OID}
+                ]})),
+                "/search/repositories" | "/search/commits" => Ok(json!({"items":[]})),
+                _ => panic!("Unexpected request {url}"),
+            },
+        });
+        search.code_search = true;
+        search.history = |_, _, _| panic!("A duplicate current manifest cannot use history");
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("forecast.md");
+        fs::write(&file, "hello\n")?;
+        assert!(discovered(&search, &Skill::read(&file)?)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lower_rank_stale_code_path_does_not_download_its_tree() -> Result<()> {
+        const OID: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let mut search = Search::new(Forge {
+            get: |url, _| match url.path() {
+                "/search/code" => Ok(json!({"items":[{
+                    "repository":{"full_name":"team/stale","default_branch":"main","stargazers_count":1},
+                    "path":"old/SKILL.md","sha":OID
+                }]})),
+                "/repos/team/stale/contents/old/SKILL.md" => {
+                    bail!("curl: (22) The requested URL returned error: 404")
+                }
+                "/search/repositories" => Ok(json!({"items":[{
+                    "full_name":"team/forecast","default_branch":"main","stargazers_count":10
+                }]})),
+                "/repos/team/forecast/git/trees/main" => Ok(json!({"tree":[{
+                    "type":"blob","mode":"100644","path":"skills/north/SKILL.md","sha":OID
+                }]})),
+                "/search/commits" => Ok(json!({"items":[]})),
+                _ => panic!("Unexpected request {url}"),
+            },
+        });
+        search.code_search = true;
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("forecast.md");
+        fs::write(&file, "hello\n")?;
+        assert_eq!(
+            discovered(&search, &Skill::read(&file)?)?.unwrap().repo,
+            "https://github.com/team/forecast"
         );
         Ok(())
     }
@@ -1822,6 +2659,7 @@ pub(crate) mod tests {
         let mut search = Search::new(Forge {
             get: |_, _| bail!("curl: (22) The requested URL returned error: 403"),
         });
+        search.tip = tip_fixture;
         search.history = history_fixture;
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("review.md");
@@ -1845,13 +2683,99 @@ pub(crate) mod tests {
             ("---\nname: review\n---\nold version", None),
         ] {
             fs::write(&path, text)?;
-            let origin = search.hints(&Skill::read(&path)?, &collections, None, || false)?;
+            let origin = search.hints(
+                &Skill::read(&path)?,
+                &collections,
+                None,
+                &OnceLock::new(),
+                || false,
+            )?;
             if let Some(origin) = &origin {
                 assert_eq!(origin.branch, "main");
                 assert_eq!(origin.repo, collections[0].0);
             }
             assert_eq!(origin.as_ref().map(|r| r.path.as_str()), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_tree_uses_a_tip_snapshot_without_a_history_walk() -> Result<()> {
+        let mut search = Search::new(Forge {
+            get: |url, _| {
+                if url.path().contains("/git/trees/") {
+                    return Ok(json!({"truncated":true,"tree":[]}));
+                }
+                Ok(json!({"stargazers_count":3}))
+            },
+        });
+        search.tip = tip_fixture;
+        search.history = |_, _, _| panic!("An exact tip match should not walk history");
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("collection.md");
+        fs::write(&file, "collection")?;
+        let skill = Skill::read(&file)?;
+        let candidate = ("https://github.com/example/pack".into(), "main".into());
+        search.verify(&candidate, &skill, false, &|| false)?;
+        search.verify(&candidate, &skill, true, &|| false)?;
+        assert_eq!(
+            search
+                .cached_origin(&skill.manifest_oid, None)
+                .unwrap()
+                .path,
+            ""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_tree_switches_to_the_git_tip() -> Result<()> {
+        let mut search = Search::new(Forge {
+            get: |url, _| {
+                if url.path().contains("/git/trees/") {
+                    return Err(ResponseTooLarge(1024).into());
+                }
+                Ok(json!({"stargazers_count":3}))
+            },
+        });
+        search.tip = tip_fixture;
+        let candidate = ("https://github.com/example/pack".into(), "main".into());
+        let index = search.load_tree(&candidate, &|| false)?;
+        assert!(!index.historical);
+        assert!(!index.tips.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_speculative_history_budget_records_an_incomplete_lookup() -> Result<()> {
+        let mut search = Search::new(Forge {
+            get: |url, _| {
+                if url.path().contains("/git/trees/") {
+                    return Ok(json!({"tree":[{
+                        "type":"blob","mode":"100644","path":"SKILL.md","sha":"different"
+                    }]}));
+                }
+                Ok(json!({"stargazers_count":3}))
+            },
+        });
+        search.history = |_, _, _| panic!("The speculative history deadline was already exhausted");
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("collection.md");
+        fs::write(&file, "collection")?;
+        let skill = Skill::read(&file)?;
+        let candidate = ("https://github.com/example/pack".into(), "main".into());
+        search.verify(&candidate, &skill, false, &|| false)?;
+        let mut error = None;
+        search.check_histories(
+            &[candidate],
+            &skill,
+            |_| false,
+            &OnceLock::from(Instant::now()),
+            &|| false,
+            &mut error,
+        );
+        assert!(error.unwrap().to_string().contains("verification budget"));
+        assert!(search.cached_origin(&skill.manifest_oid, None).is_none());
         Ok(())
     }
 
@@ -1931,10 +2855,15 @@ pub(crate) mod tests {
         ] {
             let repos = names.map(|name| (format!("https://github.com/{name}"), "main".into()));
             let search = Search::new(forge);
-            let fallback = search.hints(&skill, &repos[1..2], None, || false)?.unwrap();
+            let fallback = search
+                .hints(&skill, &repos[1..2], None, &OnceLock::new(), || false)?
+                .unwrap();
             assert!(fallback.repo.ends_with("/unrated"));
             assert_eq!(
-                search.hints(&skill, &repos, None, || false)?.unwrap().repo,
+                search
+                    .hints(&skill, &repos, None, &OnceLock::new(), || false)?
+                    .unwrap()
+                    .repo,
                 "https://github.com/b/zero"
             );
         }
@@ -1975,6 +2904,7 @@ pub(crate) mod tests {
             repo: "https://github.com/sample/collection".into(),
             branch: "main".into(),
             git: None,
+            history_complete: false,
             nodes: vec![
                 node(
                     "skills/demo/SKILL.md",
@@ -2017,7 +2947,8 @@ pub(crate) mod tests {
     fn concurrent_lookups_of_one_branch_share_the_api_request_and_git_fallback() -> Result<()> {
         use std::sync::{Barrier, atomic::AtomicUsize};
         static TREES: AtomicUsize = AtomicUsize::new(0);
-        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        static TIPS: AtomicUsize = AtomicUsize::new(0);
+        static HISTORIES: AtomicUsize = AtomicUsize::new(0);
         let mut search = Search::new(Forge {
             get: |url, _| {
                 if url.path().contains("/git/trees/") {
@@ -2028,8 +2959,12 @@ pub(crate) mod tests {
                 Ok(json!({"default_branch":"main", "stargazers_count":7}))
             },
         });
+        search.tip = |repo, branch, done| {
+            TIPS.fetch_add(1, Ordering::Relaxed);
+            tip_fixture(repo, branch, done)
+        };
         search.history = |repo, branch, done| {
-            CLONES.fetch_add(1, Ordering::Relaxed);
+            HISTORIES.fetch_add(1, Ordering::Relaxed);
             history_fixture(repo, branch, done)
         };
         let candidate = (
@@ -2054,7 +2989,8 @@ pub(crate) mod tests {
             worker.join().unwrap()
         })?;
         assert_eq!(TREES.load(Ordering::Relaxed), 1);
-        assert_eq!(CLONES.load(Ordering::Relaxed), 1);
+        assert_eq!(TIPS.load(Ordering::Relaxed), 1);
+        assert_eq!(HISTORIES.load(Ordering::Relaxed), 0);
         assert_eq!(
             search
                 .cached_origin(&current.manifest_oid, None)
@@ -2062,6 +2998,13 @@ pub(crate) mod tests {
                 .path,
             ""
         );
+        assert!(search.cached_origin(&older.manifest_oid, None).is_none());
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| search.verify(&default_branch, &older, true, &|| false));
+            search.verify(&candidate, &older, true, &|| false)?;
+            worker.join().unwrap()
+        })?;
+        assert_eq!(HISTORIES.load(Ordering::Relaxed), 1);
         assert_eq!(
             search
                 .cached_origin(&older.manifest_oid, None)

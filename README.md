@@ -74,7 +74,7 @@ In the three multi-select views, `/` filters by name and `Tab` switches between 
 
 ## Origin tracking
 
-Squirrel checks installation records and local Git metadata first. For unresolved skills, it searches GitHub using both the directory name and the name declared in `SKILL.md`. The local manifest stays on your machine. Squirrel compares its contents against the repository’s current tree and history, and prefers the most-starred repository among verified matches.
+Squirrel checks installation records and local Git metadata first. It fetches the shard for the local `SKILL.md` Git blob hash prefix and verifies the most-starred candidates on GitHub. If that produces no verified match, Squirrel searches GitHub using both the directory name and the name declared in `SKILL.md`. The local manifest stays on your machine. Squirrel compares its contents against the repository’s current tree and history, and prefers the most-starred repository among verified matches.
 
 `System skill` identifies a bundled or recognized system skill. In a skill’s details, `L` marks it as `Local skill` or clears that mark. `No tracked origin` means a match is still pending or unverified. Press `R` in its details to retry.
 
@@ -86,6 +86,12 @@ Up to two searches run at once without a GitHub token, or up to three with one. 
 Verification requires identical `SKILL.md` contents at a unique installable path. Known star counts rank ahead of unknown counts. Ties use the repository’s full name in alphabetical order. A later verified collection can improve an automatic match. Explicit Gitee sources accept `GITEE_TOKEN`. To try an isolated inventory, point `SQUIRREL_HOME` at an existing directory.
 
 Set `GH_TOKEN` or `GITHUB_TOKEN` to include GitHub code search. Git can verify a candidate when the API returns HTTP 403. Manually chosen origins stay pinned. Origins and update baselines are stored in `~/.local/state/squirrel/origins.json`.
+
+Squirrel automatically uses proxy settings from `HTTPS_PROXY` or `ALL_PROXY`. On Windows, it can also use the current user's enabled static proxy when no environment proxy is configured. `NO_PROXY` and the bypass rules for a selected Windows proxy apply. Squirrel remembers a recent successful route by host, so `api.github.com` and `github.com` can take different routes. Within the lookup time limit, it can try another available route once after a connection failure, TLS failure, or slow transfer.
+
+GitHub API requests accept compressed responses and limit the decoded response size. A path from code search can guide verification, and a shallow Git fetch can supply the current tree when an API tree request fails. Automatic matches still require identical manifest contents and a unique installable path.
+
+The [hosted index](https://jierqiu1204-star.github.io/squirrel-index/) uses the July 2026 [GitSkills snapshot](https://huggingface.co/datasets/mvaccargiu/gitskills) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The CLI fetches shards automatically, shares them across lookups in the same process, and uses its configured proxy route for the index host. Index requests contain the hash prefix and carry no GitHub token. Maintainers can build full snapshots with `tools/build-gitskills-index.py` and set `SQUIRREL_GITSKILLS_INDEX_URL` at build time to test a different host.
 
 </details>
 

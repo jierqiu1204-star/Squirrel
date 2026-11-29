@@ -74,7 +74,7 @@ curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .d
 
 ## 来源追踪
 
-Squirrel 先读安装记录和本地 Git 信息。仍缺少来源时，同时用安装目录名和 `SKILL.md` 中声明的名称搜索 GitHub。清单内容留在本机，用来比对仓库的当前和历史版本。若多个仓库都匹配，优先选星标最多的。
+Squirrel 先读安装记录和本地 Git 信息，再按本地 `SKILL.md` 的 Git blob 哈希前缀拉取分片，优先去 GitHub 核验 Star 数高的候选。未能确认时，再同时用安装目录名和清单中声明的名称搜索 GitHub。清单内容留在本机，用来比对仓库的当前和历史版本。若多个仓库均通过核验，优先选星标最多的。
 
 `System skill` 表示已识别的系统技能。在详情中按 `L` 可将自己编写的技能标记为 `Local skill`，再按一次可取消。`No tracked origin` 表示仍待确认，或尚未找到匹配项，可在详情中按 `R` 重试。
 
@@ -86,6 +86,12 @@ Squirrel 先读安装记录和本地 Git 信息。仍缺少来源时，同时用
 验证要求 `SKILL.md` 内容一致，且能定位到唯一的可安装路径。星标数已知的仓库优先，同分按仓库全名的字母顺序选择。后来验证的合集可以替换自动匹配的来源。指定 Gitee 来源时可使用 `GITEE_TOKEN`。将 `SQUIRREL_HOME` 设为一个已有目录，即可用独立的技能清单试用。
 
 设置 `GH_TOKEN` 或 `GITHUB_TOKEN` 可启用 GitHub 代码搜索。API 返回 HTTP 403 时，仍可通过 Git 核对候选。手动指定的来源会保留。来源和更新基准保存在 `~/.local/state/squirrel/origins.json`。
+
+Squirrel 会自动使用 `HTTPS_PROXY` 或 `ALL_PROXY` 中已有的代理。在 Windows 上，未配置环境代理时，还可以使用当前用户已启用的静态代理。`NO_PROXY` 和所选 Windows 代理的绕过规则仍然有效。Squirrel 按域名记住最近成功的路线，`api.github.com` 和 `github.com` 可以走不同路线。连接或 TLS 失败、传输持续过慢时，可在查找时限内换用另一条可用路线重试一次。
+
+[托管索引](https://jierqiu1204-star.github.io/squirrel-index/)基于采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 的 [GitSkills 2026 年 7 月快照](https://huggingface.co/datasets/mvaccargiu/gitskills)。客户端自动拉取所需分片，在当前进程中复用，且索引服务可使用现有代理策略。分片请求只带哈希前缀，不发送 GitHub token。维护者可以用 `tools/build-gitskills-index.py` 构建全量快照，并在构建 `squ` 时设定 `SQUIRREL_GITSKILLS_INDEX_URL` 以测试其他地址。
+
+GitHub API 请求支持压缩响应，并限制解压后的响应大小。代码搜索给出的文件路径可用于优先核对，树接口请求失败时可用 Git 浅层获取当前仓库树。自动匹配仍要求清单内容一致，并定位到唯一的可安装路径。
 
 </details>
 
