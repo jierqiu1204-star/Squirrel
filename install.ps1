@@ -32,8 +32,13 @@ try {
     & (Join-Path $package 'install.cmd')
     if ($LASTEXITCODE -ne 0) { throw 'Could not install Squirrel.' }
 
-    & (Join-Path $env:LOCALAPPDATA 'Programs\Squirrel\squ.exe') --version
+    $installedVersion = & (Join-Path $env:LOCALAPPDATA 'Programs\Squirrel\squ.exe') --version
     if ($LASTEXITCODE -ne 0) { throw 'Could not verify the installed Squirrel executable.' }
+    $expectedVersion = 'squ ' + ($release.tag_name -replace '^v', '')
+    if ($installedVersion -ne $expectedVersion) {
+        throw "Expected $expectedVersion after installation, got $installedVersion."
+    }
+    Write-Output $installedVersion
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }

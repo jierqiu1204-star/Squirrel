@@ -1,7 +1,7 @@
 class Squ < Formula
   desc "Manage, track, and update AI agent skills"
   homepage "https://github.com/jierqiu1204-star/Squirrel"
-  version "0.1.1"
+  version "0.1.2"
 
   assets = "https://api.github.com/repos/jierqiu1204-star/Squirrel/releases/assets"
   headers = ["Accept: application/octet-stream"]
@@ -12,23 +12,23 @@ class Squ < Formula
 
   on_macos do
     on_arm do
-      url "#{assets}/804044182", headers: headers
-      sha256 "70f922452fcf5ea5f66144c25da7a7a50c56c2c36d37c71046ac7d36a7d456a5"
+      url "#{assets}/808288872", headers: headers
+      sha256 "7dd8981274cc1b5597a70edb8880aee95f8c95f068b80f681917c286d827af6b"
     end
     on_intel do
-      url "#{assets}/804044166", headers: headers
-      sha256 "118b32a2b6aecec66578a5153b878002d20404de9ca5c693bbc536b7e4bc82ba"
+      url "#{assets}/808288871", headers: headers
+      sha256 "efec8aff251f374ac1e796d70ca5b932b8513c3fdf4729f07cf1191d1f383b5e"
     end
   end
 
   on_linux do
     on_arm do
-      url "#{assets}/804044187", headers: headers
-      sha256 "4ebb8f869db6247eef97003fad8bec8a0872cbb3c732c812be94f44eda4f2378"
+      url "#{assets}/808288870", headers: headers
+      sha256 "865dfd27cc165e6a60a9b5f0a8af0d8369cf19845459a4b9071a68172125463e"
     end
     on_intel do
-      url "#{assets}/804044170", headers: headers
-      sha256 "025adf5d77e546c61c5b19d3d79c4a7285e75989c56c0893fbadf4ab26bca110"
+      url "#{assets}/808288902", headers: headers
+      sha256 "afe92faacba758a33ee6b6ee6d65b9c18c9919113f240522d1e35787bee9808c"
     end
   end
 
