@@ -42,7 +42,7 @@ install_squ() {
     fi | curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 \
         -H @- -H 'Accept: application/octet-stream' -o "$work/archive" \
         "https://api.github.com/repos/jierqiu1204-star/Squirrel/releases/assets/$asset" \
-        || fail "Download failed. Private releases need a GitHub account or GH_TOKEN with read access."
+        || fail "Could not download the release archive."
 
     if command -v sha256sum >/dev/null 2>&1; then
         digest=$(sha256sum < "$work/archive")

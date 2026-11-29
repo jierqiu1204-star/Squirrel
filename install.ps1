@@ -9,9 +9,17 @@ $arch = switch ($cpu.Architecture) {
 
 $repo = 'jierqiu1204-star/Squirrel'
 $name = "squ-windows-$arch.zip"
-$metadata = gh api --hostname github.com "repos/$repo/releases/latest"
-if ($LASTEXITCODE -ne 0) { throw 'Could not read the Squirrel release.' }
-$release = ($metadata -join [Environment]::NewLine) | ConvertFrom-Json
+$releaseEndpoint = "repos/$repo/releases/latest"
+$useGh = $false
+try {
+    $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/$releaseEndpoint"
+} catch {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw }
+    $metadata = gh api --hostname github.com $releaseEndpoint
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the Squirrel release.' }
+    $release = ($metadata -join [Environment]::NewLine) | ConvertFrom-Json
+    $useGh = $true
+}
 $asset = $release.assets | Where-Object { $_.name -eq $name }
 if ($asset.digest -notmatch '^sha256:[0-9a-f]{64}$') {
     throw "No SHA-256 digest available for $name."
@@ -20,10 +28,13 @@ if ($asset.digest -notmatch '^sha256:[0-9a-f]{64}$') {
 $stage = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
-    gh release download $release.tag_name --repo "github.com/$repo" --pattern $name --dir $stage
-    if ($LASTEXITCODE -ne 0) { throw "Could not download $name." }
-
     $zip = Join-Path $stage $name
+    if ($useGh) {
+        gh release download $release.tag_name --repo "github.com/$repo" --pattern $name --dir $stage
+        if ($LASTEXITCODE -ne 0) { throw "Could not download $name." }
+    } else {
+        Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+    }
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     if ("sha256:$hash" -ne $asset.digest) { throw "SHA-256 verification failed for $name." }
 

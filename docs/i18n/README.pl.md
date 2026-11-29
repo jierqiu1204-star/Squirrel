@@ -18,43 +18,51 @@ Codex · Claude Code · OpenCode</p>
 
 ## Możliwości
 
-- **Lista według agenta** · Na początku zobaczysz wspólny katalog `~/.agents/skills/`, a następnie umiejętności zainstalowane osobno dla Codex, Claude Code, OpenCode i innych agentów na tym komputerze.
+- **Lista według agenta.** Przeszukuj `~/.agents/skills` oraz katalogi umiejętności Codex, Claude Code, Pi i pozostałych lokalnych agentów.
 - **Rozpoznawanie kolekcji** · Po rozpoznaniu jednej umiejętności ze zbioru Squirrel porównuje pozostałe z tego repozytorium z lokalnymi instalacjami. Każde dopasowanie prowadzi do właściwego podkatalogu.
 - **Aktualizacje poszczególnych umiejętności** · Squirrel sprawdza zmiany w plikach danej umiejętności. Możesz zaznaczyć wybrane aktualizacje lub zastosować je dla wszystkich agentów naraz.
 
+![Menu główne Squirrel](../assets/squ-home.png)
+
 ## Szybki start
 
-Homebrew i curl działają w systemach macOS i Linux na ARM64 i x64. W systemie Windows 10/11 możesz [zainstalować Squirrel za pomocą programu PowerShell](../../README.md#windows-powershell). Repozytorium jest prywatne. Zaloguj się raz poleceniem `gh auth login --hostname github.com`, korzystając z konta z dostępem do odczytu.
+Squirrel obsługuje macOS, Linux i Windows 10/11 na x64 i ARM64.
 
 ### Homebrew
 
 ```sh
 brew tap jierqiu1204-star/squirrel https://github.com/jierqiu1204-star/Squirrel.git
-HOMEBREW_GITHUB_API_TOKEN="$(gh auth token --hostname github.com)" brew install jierqiu1204-star/squirrel/squ
+brew install jierqiu1204-star/squirrel/squ
 ```
-
-Jeśli Git poprosi o uwierzytelnienie przy dodawaniu prywatnego repozytorium Homebrew, wykonaj raz `gh auth setup-git --hostname github.com`.
 
 ### curl
 
 ```sh
 set -o pipefail
-curl -fsSL "$(gh api repos/jierqiu1204-star/Squirrel/contents/install.sh --jq .download_url)" | sh
+curl -fsSL https://raw.githubusercontent.com/jierqiu1204-star/Squirrel/main/install.sh | sh
 ```
 
 Uruchom polecenia w Bash lub Zsh. Instalator sprawdza sumę SHA-256 archiwum i zapisuje `squ` w `~/.local/bin`. Możesz uruchomić program bezpośrednio poleceniem `~/.local/bin/squ`.
 
+### Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod -UseBasicParsing 'https://raw.githubusercontent.com/jierqiu1204-star/Squirrel/main/install.ps1')))
+```
+
+Po instalacji otwórz nowe okno PowerShell lub wiersza polecenia i uruchom `squ`.
+
 ### Zleć instalację agentowi AI
 
-> Użyj mojego zalogowanego konta GitHub, aby odczytać [llms.txt](../../llms.txt) z repozytorium `jierqiu1204-star/Squirrel`. Zainstaluj Squirrel CLI na tym komputerze i sprawdź instalację poleceniem `squ --version`.
+> Przeczytaj <https://raw.githubusercontent.com/jierqiu1204-star/Squirrel/main/llms.txt> i zainstaluj Squirrel CLI na tym komputerze. Sprawdź instalację poleceniem `squ --version`.
 
 ## Obsługa
 
-Wpisz `squ`, aby otworzyć menu. Wybierz pozycję strzałkami lub klawiszami od `1` do `5` i naciśnij `Enter`. `Esc` cofa do poprzedniego widoku, a `Q` zamyka program z ekranu głównego.
+Wpisz `squ`, aby otworzyć menu. Wybierz pozycję strzałkami lub klawiszami od `1` do `5` i naciśnij `Enter`. `Esc` cofa do poprzedniego widoku, a `Q` zamyka program z ekranu głównego. Zrzuty i skróty odpowiadają aktualnej gałęzi `main`.
 
 | Menu | Działanie |
 | --- | --- |
-| 1. `List` | Naciśnij `/`, aby wyszukać, lub `Enter`, aby zobaczyć ścieżkę i źródło umiejętności. Kolejno naciśnij `C` i `O`, aby zmienić źródło. |
+| 1. `List` | Przeglądaj umiejętności według agenta. Użyj `/`, aby szukać po nazwie, i `Enter`, aby zobaczyć ścieżkę oraz źródło. Naciśnij `C`, potem `O`, aby podać nowy URL lub wpisać `local`. |
 | 2. `Install` | Przenieś lokalną umiejętność do wspólnego katalogu albo zainstaluj ją z adresu GitHub lub Gitee. Jeśli używasz Claude Code, jego katalog również jest dostępny przy instalacji z adresu URL. |
 | 3. `Update` | Zaznacz aktualizacje spacją i zastosuj je klawiszem `Enter`. `A` aktualizuje wszystkie dostępne pozycje we wszystkich katalogach, także przy włączonym filtrowaniu. |
 | 4. `Consolidate` | Przenieś zaznaczone umiejętności do `~/.agents/skills/`. Umiejętności Claude Code są kopiowane, aby Claude nadal miał dostęp do oryginałów. |
@@ -62,21 +70,12 @@ Wpisz `squ`, aby otworzyć menu. Wybierz pozycję strzałkami lub klawiszami od 
 
 W trzech widokach z wielokrotnym wyborem `/` filtruje po nazwie, a `Tab` przełącza między wszystkimi umiejętnościami a listą katalogów.
 
+![Katalogi i liczba umiejętności według agenta](../assets/squ-list.png)
+
 ## Śledzenie źródeł
 
-Squirrel najpierw sprawdza dane instalacji i lokalne metadane Git. Jeśli źródło pozostaje nieznane, wyszukuje na GitHubie zarówno nazwę katalogu, jak i nazwę zadeklarowaną w `SKILL.md`. Treść manifestu pozostaje na komputerze. Tam jest porównywana z bieżącą i wcześniejszymi wersjami w repozytorium. Spośród potwierdzonych dopasowań pierwszeństwo ma repozytorium z największą liczbą gwiazdek.
+Squirrel sprawdza dane instalacji oraz lokalne informacje Git. Gdy źródło pozostaje nieznane, szuka skrótu pliku `SKILL.md` w [indeksie GitSkills](https://jierqiu1204-star.github.io/squirrel-index/), a w razie potrzeby nazw umiejętności na GitHubie. Weryfikuje aktualne drzewo lub historię Git. Zgodność treści musi wskazywać jedną ścieżkę możliwą do zainstalowania.
 
-`System skill` oznacza rozpoznaną umiejętność systemową. W szczegółach klawisz `L` oznacza własną umiejętność jako `Local skill` lub usuwa to oznaczenie. `No tracked origin` oznacza, że wyszukiwanie trwa lub źródło nadal jest niepotwierdzone. Klawisz `R` w szczegółach ponawia próbę.
+Lista pokazuje źródło, etap wyszukiwania lub błąd. Gdy pojawi się `F Issues`, naciśnij `F`, aby zobaczyć nierozstrzygnięte pozycje, `Enter`, aby zobaczyć szczegóły, lub `R`, aby ponowić wyszukiwanie. W szczegółach `L` pozwala oznaczyć umiejętność o nieustalonym źródle jako lokalną lub usunąć oznaczenie.
 
-<details>
-<summary>Limity wyszukiwania i dane lokalne</summary>
-
-W trybie anonimowym mogą trwać jednocześnie maksymalnie dwa wyszukiwania, a z tokenem GitHub maksymalnie trzy. Każde ma 60 sekund na sprawdzenie do trzech lokalnych wskazówek i pięciu różnych kandydatów z indeksu. Jeśli po 15 sekundach indeks zwrócił kandydatów, pozostały czas służy do ich weryfikacji. Historia kolekcji otrzymuje osobne 30 sekund. Informacje o przerwanych i bezowocnych wyszukiwaniach pozostają zapisane po restarcie.
-
-Potwierdzenie wymaga identycznej treści `SKILL.md` w jednej dającej się ustalić ścieżce instalacji. Znana liczba gwiazdek ma pierwszeństwo, a remisy rozstrzyga kolejność alfabetyczna pełnych nazw repozytoriów. Kolekcja potwierdzona później może zastąpić automatyczne dopasowanie. Dla jawnie podanych źródeł Gitee można użyć `GITEE_TOKEN`. Aby wypróbować oddzielny zestaw umiejętności, ustaw `SQUIRREL_HOME` na istniejący katalog.
-
-Ustaw `GH_TOKEN` lub `GITHUB_TOKEN`, aby włączyć wyszukiwanie w kodzie na GitHubie. Gdy API zwróci HTTP 403, Git może zweryfikować znanego kandydata. Źródła ustawione ręcznie są zachowywane. Źródła i dane odniesienia do aktualizacji są zapisywane w `~/.local/state/squirrel/origins.json`.
-
-</details>
-
-[Informacje o wydaniach](https://github.com/jierqiu1204-star/Squirrel/releases) · [Specyfikacja produktu (chiński uproszczony)](../../openspec/specs/skill-manager/spec.md) · [Interfejs terminala inspirowany Mole](https://github.com/tw93/Mole)
+Squirrel prowadzi jednocześnie do dwóch wyszukiwań pochodzenia albo do trzech z wyszukiwaniem w kodzie GitHuba. Każde trwa do 60 sekund od uruchomienia. Historia kolekcji ma osobny limit 30 sekund. Do zapytań wymagających uwierzytelnienia można użyć `GH_TOKEN`, `GITHUB_TOKEN` lub zalogowanego `gh`.
