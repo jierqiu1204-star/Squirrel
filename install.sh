@@ -10,17 +10,17 @@ install_squ() {
     platform="$(uname -s)/$(uname -m)"
     case "$platform" in
         Darwin/arm64)
-            asset=808288872
-            sha=7dd8981274cc1b5597a70edb8880aee95f8c95f068b80f681917c286d827af6b ;;
+            asset=808943944
+            sha=3d73df204ced12024964432bf018351bc847ea14fee6b78fa843fde6f2ce252f ;;
         Darwin/x86_64)
-            asset=808288871
-            sha=efec8aff251f374ac1e796d70ca5b932b8513c3fdf4729f07cf1191d1f383b5e ;;
+            asset=808943945
+            sha=0db49acaf87516c7a33d2329b09247ac7c8c7ec8afa7d06765128e9973e3657f ;;
         Linux/aarch64|Linux/arm64)
-            asset=808288870
-            sha=865dfd27cc165e6a60a9b5f0a8af0d8369cf19845459a4b9071a68172125463e ;;
+            asset=808943913
+            sha=20aa92314535a5e5ed399fdd038ce565ff9c654e79569322fd9820f5a3f7f5e4 ;;
         Linux/x86_64)
-            asset=808288902
-            sha=afe92faacba758a33ee6b6ee6d65b9c18c9919113f240522d1e35787bee9808c ;;
+            asset=808943927
+            sha=78c42e5b8f56ad17fe774ac1b472e33aaa762875aac4987f0b5287a69c89e103 ;;
         *) fail "Unsupported platform for the curl installer ($platform). See the installation options in the README." ;;
     esac
 
