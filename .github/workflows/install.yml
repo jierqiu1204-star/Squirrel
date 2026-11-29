@@ -1,7 +1,8 @@
-name: Unix installers
+name: Release installers
 on:
   push:
     paths:
+      - install.ps1
       - install.sh
       - Formula/squ.rb
       - .github/workflows/install.yml
@@ -41,3 +42,20 @@ jobs:
           brew install jierqiu1204-star/squirrel/squ
           brew test jierqiu1204-star/squirrel/squ
           cmp "$(brew --prefix)/bin/squ" "$RUNNER_TEMP/squ-bin/squ"
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install the latest release with PowerShell
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\install.ps1
